@@ -469,9 +469,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
     let tier = options.TiledResourcesTier.0;
-    // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
-    // until they are tried, CONTRIBUTING.md Rule 2.)
-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    // (Measured on Windows NVIDIA only by default: AMD and Wine keep the placed
+    // layout unless `LARP_ALIAS_TILED=force` opts in for Tier 2+ testing.)
+    let tiled = match alias_tiled() {
+        AliasTiled::Off => false,
+        AliasTiled::Auto => one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine(),
+        AliasTiled::Force => one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !crate::host::on_wine(),
+    };
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
@@ -962,17 +966,30 @@ pub(crate) fn report() {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasTiled {
+    Off,
+    Auto,
+    Force,
+}
+
 /// Whether the alias pool uses 64 KiB reserved/tiled resources (`#5693`) on
-/// supported GPUs (`LARP_ALIAS_TILED`: default on; `0` falls back to placed).
-fn alias_tiled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ALIAS_TILED")
-            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
-        if !on {
-            tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
+/// supported GPUs (`LARP_ALIAS_TILED`: default auto, `0`/`off` falls back to
+/// placed, `force` enables on AMD Tier 2+ as well).
+fn alias_tiled() -> AliasTiled {
+    static MODE: std::sync::OnceLock<AliasTiled> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_ALIAS_TILED").ok().as_deref().map(str::trim) {
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => AliasTiled::Off,
+            Some(v) if v.eq_ignore_ascii_case("force") => AliasTiled::Force,
+            _ => AliasTiled::Auto,
+        };
+        match mode {
+            AliasTiled::Off => tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps"),
+            AliasTiled::Force => tracing::info!("alias pool: tiled layout forced (LARP_ALIAS_TILED=force)"),
+            AliasTiled::Auto => {}
         }
-        on
+        mode
     })
 }
 

@@ -1350,6 +1350,44 @@ impl HostHeap {
         true
     }
 
+    /// Clears title view slots whose `VIEW_TAG` descriptor entry has already
+    /// been forgotten (`descriptor::forget`), retiring their held
+    /// `ID3D12Resource` references safely via `unmake` -> `keep(None)` ->
+    /// `host::retire`. Called when an old alias-pool reservation is replaced on
+    /// frame reset so stale slots cannot pin the old alias-pool heap in VRAM.
+    pub(crate) fn purge_ended_title_slots(&self) -> usize {
+        if self.sampler {
+            return 0;
+        }
+        let limit = (self.count as usize).min(self.made_ready.len());
+        let mut candidates: Vec<(u32, u64)> = Vec::new();
+        for (i, slot) in self.made_ready[..limit].iter().enumerate() {
+            let key = slot.load(std::sync::atomic::Ordering::Acquire);
+            if key == 0 {
+                continue;
+            }
+            let generation = (key >> 32) as u32;
+            if (generation >> super::KIND_SHIFT) == 0 {
+                candidates.push((i as u32, key));
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        // Batch-check VIEWS under a single lock and drop it before taking any
+        // `self.made` lock (preserves lock order `made -> VIEWS`).
+        let ended = super::ended_views(&candidates);
+        let mut cleared = 0usize;
+        for (index, key) in ended {
+            let mut made = self.made.lock(index);
+            if made.get() == key {
+                self.unmake(&mut made, index);
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())

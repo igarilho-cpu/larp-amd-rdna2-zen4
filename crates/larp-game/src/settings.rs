@@ -282,10 +282,11 @@ impl Setting {
 
 
     /// Whether the option is given at the launch alone, by its environment
-    /// variable: the output size, which the launcher passes through
-    /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
+    /// variable. Resolution is exposed in both `settings.ini` and the F10 menu
+    /// (taking effect on next start via `When::Start`), with `LARP_RESOLUTION`
+    /// still winning as an environment override.
     pub const fn at_launch(&self) -> bool {
-        matches!(self.target, Target::OutputSize { .. })
+        false
     }
 }
 

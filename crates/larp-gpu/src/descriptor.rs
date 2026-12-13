@@ -322,6 +322,38 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Filters `(slot_index, key)` pairs whose `VIEW_TAG` entry has already ended
+/// (released via [`forget`]), acquiring `VIEWS` once and releasing it before
+/// returning.
+pub(super) fn ended_views(keys: &[(u32, u64)]) -> Vec<(u32, u64)> {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    keys.iter()
+        .copied()
+        .filter(|&(_, key)| {
+            let i = key as u32;
+            let generation = (key >> 32) as u32;
+            views.list.get(i as usize).is_none_or(|(_, cur)| *cur != generation)
+        })
+        .collect()
+}
+
+/// Purges ended `VIEW_TAG` title slots across all live shader-visible heaps so
+/// released alias-pool resources do not pin old alias-pool heaps in VRAM.
+pub(crate) fn purge_ended_views() -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cleared = 0usize;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS.read()` is held.
+        if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
+            cleared += host.purge_ended_title_slots();
+        }
+    }
+    if cleared > 0 {
+        tracing::info!(cleared, "alias pool reset: purged ended descriptor slots to release old heap");
+    }
+    cleared
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;

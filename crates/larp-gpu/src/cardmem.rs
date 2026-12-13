@@ -530,14 +530,39 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
 /// a frame held, and the runtimes' own share is not reported.
 const UPSCALER_ROOM: u64 = 512 << 20;
 
-/// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
+/// Percentage of VRAM budget `Pool::Copies` may occupy before spilling to PC
+/// memory (`LARP_COPY_CAP_PCT`, clamped `25..=90`, default `80`).
+fn copy_cap_pct() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        let pct = std::env::var("LARP_COPY_CAP_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|p| p.clamp(25, 90))
+            .unwrap_or(80);
+        if pct != 80 {
+            tracing::info!(pct, "card memory: copy placement cap set to {pct}% of VRAM budget (LARP_COPY_CAP_PCT)");
+        }
+        pct
+    })
+}
+
+fn placement_cap_pct(budget: u64, upscaler: bool, pct: u64) -> u64 {
+    let cap = if pct == 80 {
+        budget / 10 * 8
+    } else {
+        (u128::from(budget) * u128::from(pct) / 100) as u64
+    };
+    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+}
+
+/// The use the copies placed on the card may bring the card's to: `copy_cap_pct`%
+/// (default 80%) of the budget, less [`UPSCALER_ROOM`] on a card under
 /// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
 /// past it is placed in the PC's memory, which costs reads over the bus;
 /// past the budget the system pages and the device is removed.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+    placement_cap_pct(budget, upscaler, copy_cap_pct())
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
@@ -800,5 +825,16 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn placement_cap_pct_scales_copy_budget_and_reserves_upscaler_room() {
+        let budget = 8000 << 20;
+        assert_eq!(placement_cap_pct(budget, false, 80), (budget / 100) * 80);
+        assert_eq!(placement_cap_pct(budget, false, 55), (budget / 100) * 55);
+        assert_eq!(
+            placement_cap_pct(budget, true, 55),
+            ((budget / 100) * 55).saturating_sub(UPSCALER_ROOM)
+        );
     }
 }

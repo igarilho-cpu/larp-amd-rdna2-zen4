@@ -2078,6 +2078,39 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Evicts any loose shadow windows overlapping an alias pool reservation
+/// `[start, end)` that the title just replaced on a frame reset, retiring
+/// their buffers safely so the old alias-pool heap can be released.
+pub(crate) fn evict_pool_range(start: u64, end: u64) {
+    let gone: Vec<Arc<Shadow>> = {
+        let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        if loose.is_empty() {
+            return;
+        }
+        let over: Vec<(u64, u64)> = loose
+            .range((start.saturating_sub(WINDOW), 0)..(end, 0))
+            .filter(|(k, _)| k.0 < end && k.0.saturating_add(k.1) > start)
+            .map(|(k, _)| *k)
+            .collect();
+        over.into_iter().filter_map(|key| loose.remove(&key)).collect()
+    };
+    if !gone.is_empty() {
+        let bytes: u64 = gone.iter().map(|s| s.len).sum();
+        tracing::info!(
+            count = gone.len(),
+            kib = bytes >> 10,
+            start = format_args!("{start:#x}"),
+            end = format_args!("{end:#x}"),
+            "alias pool reset: evicted stale loose shadow windows"
+        );
+    }
+    for shadow in gone {
+        let (wstart, wlen) = shadow.span();
+        crate::descriptor::stage::changed(wstart, wstart.saturating_add(wlen));
+        crate::host::retire(shadow);
+    }
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.

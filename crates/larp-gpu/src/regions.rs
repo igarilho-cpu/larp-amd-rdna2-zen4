@@ -1215,6 +1215,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     let mut owned = OWNED.write();
     let end = base.saturating_add(len);
     let mut changed = false;
+    let mut evicted_pools: Vec<(usize, usize)> = Vec::new();
     if (kind, flags, protect) == POOL {
         POOL_PLACEMENTS.fetch_add(1, Relaxed);
         let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
@@ -1226,6 +1227,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
                 owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
             for (b, e) in gone {
                 owned.map.remove(&b);
+                evicted_pools.push((b, e));
                 tracing::debug!(
                     base = format_args!("{b:#x}"),
                     len = format_args!("{:#x}", e - b),
@@ -1263,6 +1265,13 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if changed {
         owned.recompute_bounds();
         OWNED.fast.publish(&owned);
+    }
+    drop(owned);
+    if !evicted_pools.is_empty() {
+        for (b, e) in evicted_pools {
+            crate::shadow::evict_pool_range(b as u64, e as u64);
+        }
+        crate::descriptor::purge_ended_views();
     }
 }
 
