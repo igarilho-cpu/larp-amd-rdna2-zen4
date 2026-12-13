@@ -89,6 +89,13 @@ fn main() {
             .define("ENABLE_HARDENING", None)
             .warnings(false)
             .opt_level(2);
+        if msvc {
+            b.no_default_flags(true)
+                .flag("/nologo")
+                .flag("/MD")
+                .flag("/O2")
+                .flag("/W0");
+        }
         if x86 {
             b.define("OPUS_HAVE_RTCD", None)
                 .define("CPU_INFO_BY_C", None)
