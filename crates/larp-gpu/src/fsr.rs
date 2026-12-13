@@ -211,6 +211,21 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// Picks the first FidelityFX upscaler provider whose version matches
+/// `requested` exactly or as a dot-separated prefix (`"4.1"` -> `"4.1.2"`,
+/// `"3.1"` -> `"3.1.6"`). Returns `None` for empty or `"auto"` requests.
+fn select_fsr_version_id(requested: &str, available: &[(u64, String)]) -> Option<(u64, String)> {
+    let want = requested.trim();
+    if want.is_empty() || want.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let prefix = format!("{want}.");
+    available
+        .iter()
+        .find(|(_, name)| name == want || name.starts_with(&prefix))
+        .map(|(id, name)| (*id, name.clone()))
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -233,8 +248,28 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut override_desc = std::env::var("LARP_FSR_VERSION").ok().and_then(|want| {
+        let available = ffx::versions(ffx::CREATE_UPSCALE);
+        select_fsr_version_id(&want, &available).map(|(id, name)| {
+            tracing::info!(
+                requested = %want.trim(),
+                selected = %name,
+                id = format_args!("{id:#x}"),
+                "FSR: overriding upscaler version (LARP_FSR_VERSION)"
+            );
+            ffx::OverrideVersion {
+                header: Header::new(ffx::OVERRIDE_VERSION),
+                version_id: id,
+            }
+        })
+    });
     if version.is_some() {
+        if let Some(ref mut ov) = override_desc {
+            version_desc.header.next = &mut ov.header;
+        }
         backend.header.next = &mut version_desc.header;
+    } else if let Some(ref mut ov) = override_desc {
+        backend.header.next = &mut ov.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -449,4 +484,24 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_fsr_version_id;
+
+    #[test]
+    fn fsr_version_override_matches_prefix_and_exact() {
+        let versions = vec![
+            (0x412, "4.1.2".to_owned()),
+            (0x316, "3.1.6".to_owned()),
+            (0x234, "2.3.4".to_owned()),
+        ];
+        assert_eq!(select_fsr_version_id("4.1", &versions), Some((0x412, "4.1.2".to_owned())));
+        assert_eq!(select_fsr_version_id("3.1", &versions), Some((0x316, "3.1.6".to_owned())));
+        assert_eq!(select_fsr_version_id("3.1.6", &versions), Some((0x316, "3.1.6".to_owned())));
+        assert_eq!(select_fsr_version_id("auto", &versions), None);
+        assert_eq!(select_fsr_version_id("", &versions), None);
+        assert_eq!(select_fsr_version_id("5.0", &versions), None);
+    }
 }

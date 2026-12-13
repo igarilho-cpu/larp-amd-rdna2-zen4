@@ -105,17 +105,29 @@ const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_SPLIT: u32 = 0x8000_0000;
 pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
+const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+const SYNC_PREDICATION: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_CLEAR_UAV: u32 = 0x8000;
+const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+const SYNC_COPY_RTAS: u32 = 0x100_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_VERTEX_BUFFER: u32 = 0x1;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+const ACCESS_STREAM_OUTPUT: u32 = 0x100;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
+const ACCESS_PREDICATION: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RTAS_READ: u32 = 0x4000;
+const ACCESS_RTAS_WRITE: u32 = 0x8000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -1309,11 +1321,16 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    /// Before a buffer-only copy on the card: when `LARP_SCOPED_COPY_BARRIER=1`,
+    /// scopes away from `RENDER_TARGET` and `DEPTH_STENCIL` stages.
+    BufferCopyBefore,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
     /// Between the two copies through a list buffer of `copy_owned`.
     CopyBetween,
+    /// After a buffer-only copy on the card.
+    BufferCopyAfter,
     /// After a copy on the card.
     CopyAfter,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
@@ -1321,35 +1338,85 @@ pub(crate) enum Wait {
     Dump,
 }
 
+/// Whether buffer-only copy waits narrow `SYNC_ALL` away from RT/DS stages
+/// (`LARP_SCOPED_COPY_BARRIER=1`, opt-in).
+pub(crate) fn scoped_copy_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_SCOPED_COPY_BARRIER").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE")
+        );
+        if on {
+            tracing::info!("barriers: LARP_SCOPED_COPY_BARRIER=1, using scoped buffer copy waits");
+        }
+        on
+    })
+}
+
 impl Wait {
-    /// The global barrier it is: from the accesses that may have written
-    /// what follows reads, to the access that follows.
-    /// - After the clamp: its compute writes before; the fetch after.
-    /// - Before a copy: earlier accesses, including copies and uploads
-    ///   recorded outside this helper; the copy after, named by its sync.
-    /// - Between the two copies through a list buffer: the first copy's
-    ///   read of a range the second writes.
-    /// - After a copy: its reads and writes before; anything after.
-    /// - Before the dump's copies: anything before; the copies after.
-    ///
-    /// A global barrier whose access before is any (COMMON) has any after:
-    /// D3D12 refuses another (the list does not close; vkd3d-proton takes
-    /// it), so such a wait names what follows by its sync.
-    fn global(self) -> Global {
+    fn global_for(self, scoped: bool, raytracing: bool) -> Global {
+        let buffer_sync = || {
+            let mut sync = SYNC_ALL_SHADING
+                | SYNC_COMPUTE_SHADING
+                | SYNC_COPY
+                | SYNC_INDEX_INPUT
+                | SYNC_EXECUTE_INDIRECT
+                | SYNC_PREDICATION
+                | SYNC_CLEAR_UAV;
+            if raytracing {
+                sync |= SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+            }
+            sync
+        };
+        let buffer_access = || {
+            let mut access = ACCESS_VERTEX_BUFFER
+                | ACCESS_CONSTANT_BUFFER
+                | ACCESS_INDEX_BUFFER
+                | ACCESS_UNORDERED_ACCESS
+                | ACCESS_SHADER_RESOURCE
+                | ACCESS_STREAM_OUTPUT
+                | ACCESS_INDIRECT_ARGUMENT
+                | ACCESS_PREDICATION
+                | ACCESS_COPY_DEST
+                | ACCESS_COPY_SOURCE;
+            if raytracing {
+                access |= ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
+            }
+            access
+        };
         match self {
-            Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::BufferCopyBefore if scoped => Global {
+                sync: [buffer_sync(), SYNC_COPY],
+                access: [buffer_access(), ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+            },
+            Wait::BufferCopyBefore | Wait::CopyBefore => {
+                Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+            }
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
-            Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::BufferCopyAfter if scoped => Global {
+                sync: [SYNC_COPY, buffer_sync()],
+                access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, buffer_access()],
+            },
+            Wait::BufferCopyAfter | Wait::CopyAfter => {
+                Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
+            }
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
     }
 
+    fn global(self) -> Global {
+        self.global_for(scoped_copy_barriers(), true)
+    }
+
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::BufferCopyBefore => "before a buffer copy on the card",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
+            Wait::BufferCopyAfter => "after a buffer copy on the card",
             Wait::CopyAfter => "after a copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
         }
@@ -1358,9 +1425,9 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::BufferCopyBefore | Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
-            Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::BufferCopyAfter | Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }

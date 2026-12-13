@@ -21,14 +21,31 @@ fn main() {
     // `/EHsc` MSVC catches it but runs no destructor on the way, so a lock
     // taken by a guard stays taken. GCC and Clang unwind by default.
     // (LarpCity PR #5691.)
+    let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let has_avx512f = features.split(',').any(|f| f == "avx512f");
+    let has_avx2 = features.split(',').any(|f| f == "avx2");
     if build.get_compiler().is_like_msvc() {
-        build.flag("/EHsc");
+        build.flag("/EHsc").flag("/O2");
+        if has_avx512f {
+            build.flag("/arch:AVX512");
+            println!("cargo:warning=larp-gpu CXX arch: /O2 /arch:AVX512");
+        } else if has_avx2 {
+            build.flag("/arch:AVX2");
+            println!("cargo:warning=larp-gpu CXX arch: /O2 /arch:AVX2");
+        }
     }
     build.compile("larp_d3d12ma");
     // The SEH guard around the host's pipeline creation (`src/pipeline/blobs.rs`), in plain C
     // for MSVC's `__try`/`__except`. From larp-amd fdfe2bd.
-    cc::Build::new()
-        .file("d3d12ma/seh_guard.c")
-        .warnings(false)
-        .compile("larp_seh_guard");
+    let mut seh = cc::Build::new();
+    seh.file("d3d12ma/seh_guard.c").warnings(false);
+    if seh.get_compiler().is_like_msvc() {
+        seh.flag("/O2");
+        if has_avx512f {
+            seh.flag("/arch:AVX512");
+        } else if has_avx2 {
+            seh.flag("/arch:AVX2");
+        }
+    }
+    seh.compile("larp_seh_guard");
 }

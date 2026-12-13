@@ -4,6 +4,28 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// Enables x86-64 MXCSR Flush-To-Zero (FTZ) and Denormals-Are-Zero (DAZ) on
+/// the current thread unless disabled via `LARP_FTZ_DAZ=0`.
+#[cfg(target_arch = "x86_64")]
+fn enable_ftz_daz() {
+    let off = matches!(
+        std::env::var("LARP_FTZ_DAZ").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "OFF" | "false" | "FALSE")
+    );
+    if off {
+        return;
+    }
+    // SAFETY: reading and setting FTZ (bit 15) + DAZ (bit 6) in MXCSR on x86_64.
+    unsafe {
+        let csr = std::arch::x86_64::_mm_getcsr();
+        std::arch::x86_64::_mm_setcsr(csr | 0x8040);
+    }
+    tracing::info!("cpu: MXCSR FTZ+DAZ enabled (LARP_FTZ_DAZ=0 disables)");
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn enable_ftz_daz() {}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -18,6 +40,7 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    enable_ftz_daz();
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
