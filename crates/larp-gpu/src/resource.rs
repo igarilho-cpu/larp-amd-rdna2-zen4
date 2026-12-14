@@ -2095,6 +2095,28 @@ pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
+/// The textures made for placed views ([`PLACED_TEXTURES`], kept for the
+/// run): how many, how many of them have a host copy, and those copies'
+/// bytes by the title's footprint. For the card memory summary, in every
+/// build: this table only grows, and the line shows by how much.
+pub(crate) fn placed_census() -> [u64; 3] {
+    let placed: Vec<usize> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .copied()
+        .collect();
+    let mut out = [placed.len() as u64, 0, 0];
+    for p in placed {
+        let r = resource(p as This);
+        if r.host.made.get().is_some() {
+            out[1] += 1;
+            out[2] += footprint(&r.desc).map_or(0, |f| f.size);
+        }
+    }
+    out
+}
+
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
@@ -2329,7 +2351,20 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // In the alias pool, clearable UAV textures receive ALLOW_RENDER_TARGET so
+    // discarded water/compute pool textures can be zeroed via hardware ClearRenderTargetView
+    // instead of a per-frame zero-copy (larpcity/larp #6271 + #6604).
+    let pool_rt = at != 0 && crate::barriers::clearable(d.flags, d.format, d.sample_count);
+    let pool_plain = if pool_rt {
+        D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0),
+            ..plain
+        }
+    } else {
+        plain
+    };
+    let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags, ..desc1 };
+    let in_pool = if at != 0 { crate::poolheap::texture(at, &pool_plain) } else { None };
     // A read-only texture (no target, depth or unordered flag) is created
     // not resident and handed to the paging queue, the host queues waiting
     // for it (`crate::residency`, `LARP_ASYNC_RESIDENT`): its creation then
@@ -2357,7 +2392,7 @@ fn host_texture(
                         device.CreatePlacedResource2(
                             pool_heap,
                             *offset,
-                            &desc1,
+                            &pool_desc1,
                             D3D12_BARRIER_LAYOUT(state as i32),
                             clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                             (!formats.is_empty()).then_some(formats.as_slice()),
@@ -2367,7 +2402,7 @@ fn host_texture(
                 }
                 crate::poolheap::Where::Tiled(..) => {
                     let _zone = larp_tracy::zone!("host texture: CreateReservedResource2");
-                    let reserved = crate::poolheap::reserved_desc(&plain);
+                    let reserved = crate::poolheap::reserved_desc(&pool_plain);
                     // SAFETY: as the committed creation below, a texture
                     // in 64 KiB tiles; its tiles are mapped before any list
                     // that uses it runs (`crate::poolheap::map`).
@@ -2385,7 +2420,10 @@ fn host_texture(
             };
             let held = |t: &ID3D12Resource| match place {
                 crate::poolheap::Where::Placed(pool_heap, _) => crate::poolheap::hold(t, pool_heap),
-                crate::poolheap::Where::Tiled(pool_heap, tiles) => crate::poolheap::map(t, pool_heap, tiles),
+                // Held too, so `poolheap::pooled` recognizes tiled alias-pool textures.
+                crate::poolheap::Where::Tiled(pool_heap, tiles) => {
+                    crate::poolheap::map(t, pool_heap, tiles) && crate::poolheap::hold(t, pool_heap)
+                }
             };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if held(&t) => {
@@ -2858,7 +2896,10 @@ pub(crate) extern "system" fn create_at_address(
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
-            let d = host_desc(&desc);
+            let mut d = host_desc(&desc);
+            if crate::barriers::clearable(d.flags, d.format, d.sample_count) {
+                d.flags |= 1; // TARGET / ALLOW_RENDER_TARGET (#6604)
+            }
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };

@@ -27,7 +27,7 @@ const LIVE: u8 = 2;
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
 /// Respect a fixed user override. On 12-thread systems adjust only the cost
 /// threshold, never the ordering rules or the number of groups.
-static WEIGHT: AtomicU64 = AtomicU64::new(256);
+static WEIGHT: AtomicU64 = AtomicU64::new(192);
 
 fn adaptive() -> bool {
     static AUTO: OnceLock<bool> = OnceLock::new();
@@ -54,13 +54,13 @@ fn tune(weight: u64, d: &[u64; N], frames: u64) -> u64 {
     if frames < 45 || d[CALLS] < frames * 3 {
         return weight;
     }
-    if d[LATER_BLOCKED] > frames / 10 || d[SPLIT] > frames * 2
+    if d[LATER_BLOCKED] > frames / 10 || d[SPLIT] > frames * 3
         || d[PLAN_US] > frames * 350 || (d[SPLIT] > frames / 4
             && d[ADVANCE_US] < d[PLAN_US].saturating_mul(2)) {
-        return (weight + 64).min(512);
+        return (weight + 32).min(512);
     }
     if d[SPLIT] < frames / 2 && d[PLAN_US] < frames * 120 {
-        return weight.saturating_sub(64).max(128);
+        return weight.saturating_sub(32).max(128);
     }
     weight
 }
@@ -770,14 +770,14 @@ mod tests {
         d[CALLS] = 100;
         assert_eq!(tune(256, &d, 100), 256);
         d[CALLS] = 700;
-        assert_eq!(tune(256, &d, 100), 192);
+        assert_eq!(tune(256, &d, 100), 224);
         assert_eq!(tune(128, &d, 100), 128);
         d[SPLIT] = 100;
         d[PLAN_US] = 10000;
         d[ADVANCE_US] = 90000;
         assert_eq!(tune(192, &d, 100), 192);
         d[LATER_BLOCKED] = 25;
-        assert_eq!(tune(192, &d, 100), 256);
+        assert_eq!(tune(192, &d, 100), 224);
         assert_eq!(tune(512, &d, 100), 512);
     }
 

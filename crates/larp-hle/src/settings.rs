@@ -813,13 +813,24 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let keep_taa = std::env::var("LARP_KEEP_GAME_TAA")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let auto_disable_taa = !keep_taa && larp_gpu::dlss::live();
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        let written = o.written().or_else(|| {
+            if o.def.key == "taa" && auto_disable_taa {
+                Some(0.0)
+            } else {
+                None
+            }
+        });
+        match written {
             None => {
                 if first
                     || o.title.is_none()

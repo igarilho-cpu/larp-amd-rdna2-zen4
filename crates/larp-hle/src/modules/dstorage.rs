@@ -607,17 +607,34 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Parses `LARP_DSTORAGE_PRIORITY` into Windows thread priority for DirectStorage
+/// decompression workers (MiniXS v2.2.1): defaults to `THREAD_PRIORITY_BELOW_NORMAL`
+/// so streaming bursts never preempt title recording threads on 6C/12T CPUs.
+#[cfg(windows)]
+fn worker_priority() -> i32 {
+    static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+        };
+        let prio = match std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("0" | "normal") => THREAD_PRIORITY_NORMAL,
+            Some("lowest") => THREAD_PRIORITY_LOWEST,
+            _ => THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        tracing::info!(priority = prio, "dstorage: worker thread priority (LARP_DSTORAGE_PRIORITY; default below-normal)");
+        prio
+    })
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+            worker_priority(),
         );
     }
     let mut lanes = scheduler.lock();

@@ -223,12 +223,23 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data under which a resource of a pool holds its heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether host resource `resource` lies in a pool's heap ([`hold`]): its memory is other members' too.
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
+    let mut size = 0u32;
+    // SAFETY: a plain query on a live object; no data is asked for, only its size.
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    size != 0 && asked.map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -569,23 +580,35 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             if !shares[i][j] {
                 continue;
             }
-            if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
+            let conflict = if tiled {
                 let common = common_bytes(&ones[i], &ones[j]);
-                if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common) {
-                    shares[i][j] = false;
-                    shares[j][i] = false;
-                    if tiled {
-                        // Detach the smaller member from shared guest page indices so
-                        // `tile_layout` allocates tiles using `shares` and never maps
-                        // it onto any tile occupied by its incompatible partner.
-                        let smaller = if ones[i].size <= ones[j].size { i } else { j };
-                        if !isolate_tiled.contains(&smaller) {
-                            isolate_tiled.push(smaller);
-                        }
+                incompatible_tiled_2d_pair((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common)
+            } else if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
+                let common = common_bytes(&ones[i], &ones[j]);
+                incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common)
+            } else {
+                false
+            };
+            if conflict {
+                shares[i][j] = false;
+                shares[j][i] = false;
+                if tiled {
+                    // Detach the smaller member from shared guest page indices so
+                    // `tile_layout` allocates tiles using `shares` and never maps
+                    // it onto any tile occupied by its incompatible partner.
+                    let smaller = if ones[i].size <= ones[j].size { i } else { j };
+                    if !isolate_tiled.contains(&smaller) {
+                        isolate_tiled.push(smaller);
                     }
                 }
             }
         }
+    }
+    if tiled && !isolate_tiled.is_empty() {
+        tracing::info!(
+            isolated = isolate_tiled.len(),
+            "alias pool: isolated partially-overlapping cross-format 2D RT/UAV textures in tiled heap"
+        );
     }
     for i in isolate_tiled {
         pages_of[i].clear();
@@ -1078,6 +1101,45 @@ fn incompatible_float_alias(
     is_shoreline_float_pair(a, b)
 }
 
+/// In tiled mode, two partially-overlapping 2D RT/UAV textures with different
+/// multi-channel HDR float formats (`R11G11B10_FLOAT`, `R16G16B16A16_FLOAT`,
+/// `R32G32B32A32_FLOAT`) have incompatible opaque 64 KiB tile layouts on NVIDIA
+/// D3D12 (producing bright RGB/neon fringes when foreign HDR float bytes are
+/// sampled across partial overlaps).
+fn incompatible_tiled_2d_pair(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    if a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || b.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return false;
+    }
+    if a.Format == b.Format {
+        return false;
+    }
+    let rw = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let is_hdr_float_rw = |d: &D3D12_RESOURCE_DESC| {
+        (d.Flags & rw).0 != 0
+            && matches!(
+                d.Format,
+                DXGI_FORMAT_R11G11B10_FLOAT
+                    | DXGI_FORMAT_R16G16B16A16_FLOAT
+                    | DXGI_FORMAT_R32G32B32A32_FLOAT
+            )
+    };
+    is_hdr_float_rw(a) && is_hdr_float_rw(b)
+}
+
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`
 /// console bytes, scaled to the smaller of each member's host size fraction.
 fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
@@ -1089,7 +1151,7 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::{allowed_overlap, incompatible_float_alias, tile_layout, PAGE};
+    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, tile_layout, PAGE};
 
     #[test]
     fn shoreline_float_views_cannot_share_a_partial_allocation() {
@@ -1115,6 +1177,39 @@ mod overlap_tests {
         assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
         let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
         assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+    }
+
+    #[test]
+    fn tiled_hdr_float_cross_format_pairs_cannot_partially_alias() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let hdr16 = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let hdr11 = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..hdr16
+        };
+        let hdr32 = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..hdr16
+        };
+        let full = 4 << 20;
+        let part = 1 << 20;
+        assert!(incompatible_tiled_2d_pair((&hdr16, full), (&hdr11, part), part));
+        assert!(incompatible_tiled_2d_pair((&hdr11, part), (&hdr16, full), part));
+        assert!(incompatible_tiled_2d_pair((&hdr32, full), (&hdr16, part), part));
+        // Full overlap or same-format pairs are still allowed to share tiles.
+        assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&hdr11, full), full));
+        assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&hdr16, part), part));
+        // HDR paired with non-HDR UNORM stays shared to keep the tiled heap compact.
+        let r8 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..hdr11 };
+        assert!(!incompatible_tiled_2d_pair((&hdr16, full), (&r8, part), part));
     }
 
     #[test]

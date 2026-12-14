@@ -624,6 +624,63 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
     }
 }
 
+const RECORDING_PROCESSORS: u64 = 0x1F00;
+const PRIORITY_HIGHEST: i32 = 2;
+const TASK_WORKERS: usize = 8;
+const LEFT_FOR_OTHERS: usize = 2;
+
+static RECORD_RAISED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn record_raise_room(logical: usize, raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => 0,
+        Some(v) if v.eq_ignore_ascii_case("all") => usize::MAX,
+        Some(v) if v.parse::<usize>().is_ok() => v.parse::<usize>().unwrap(),
+        _ => logical.saturating_sub(TASK_WORKERS + LEFT_FOR_OTHERS),
+    }
+}
+
+fn recording_priority(thread: *mut c_void, mask: u64) {
+    if mask == 0 || mask & !RECORDING_PROCESSORS != 0 {
+        return;
+    }
+    static ROOM: OnceLock<usize> = OnceLock::new();
+    let room = *ROOM.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let env = std::env::var("LARP_RECORD_PRIORITY").ok();
+        let r = record_raise_room(logical, env.as_deref());
+        tracing::info!(room = r, logical, "recording threads: LARP_RECORD_PRIORITY configured (larp-amd 4.7.3)");
+        r
+    });
+    if room == 0 {
+        return;
+    }
+    static IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    {
+        let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+        if !ids.contains(&id) {
+            if ids.len() >= room {
+                if RECORD_RAISED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    tracing::info!(raised = ids.len(), "recording threads: priority cap reached, leaving spare threads for OS/audio");
+                }
+                return;
+            }
+            ids.push(id);
+        }
+    }
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if set(thread, PRIORITY_HIGHEST) == 0 {
+        if RECORD_RAISED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "recording threads: host refused to raise priority");
+        }
+        return;
+    }
+    if RECORD_RAISED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!("recording threads: raised to THREAD_PRIORITY_HIGHEST as title places each on recording processors");
+    }
+}
+
 /// The title's placement of a thread: not passed on, or translated from the
 /// console's processors to the host's, by the mode (the module's text).
 pub extern "system" fn SetThreadGroupAffinity(
@@ -637,6 +694,7 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
+    recording_priority(thread, asked.mask as u64);
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
