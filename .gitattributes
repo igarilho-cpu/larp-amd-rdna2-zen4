@@ -1,0 +1,3 @@
+# Hashed byte-for-byte into the decoded-texture store identity (bcpack::IDENTITY):
+# keep LF on every checkout, whatever core.autocrlf says.
+crates/larp-formats/src/bcpack/bcpack.rs eol=lf
