@@ -214,6 +214,10 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    larp_loader::report_crashes();
+    if let Some(crash_log) = std::env::var_os("LARP_CRASH_LOG").filter(|v| !v.is_empty()) {
+        larp_loader::log_crashes_to(PathBuf::from(crash_log));
+    }
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
     larp_tracy::thread_name("larp-main");
@@ -265,8 +269,12 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
+            // Reserve a low-4GiB VA guard before mods, D3D12, drivers, or
+            // shader caches can fragment the 32-bit address space needed by
+            // the title's `ADDRESS_32BIT` graphics pools.
             if execute {
+                larp_hle::modules::xmem::reserve_low_4gb();
+                // Mods load before the title is mapped and started, as LarpCity's do.
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

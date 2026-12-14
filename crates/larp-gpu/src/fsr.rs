@@ -226,6 +226,30 @@ fn select_fsr_version_id(requested: &str, available: &[(u64, String)]) -> Option
         .map(|(id, name)| (*id, name.clone()))
 }
 
+/// Optional provider override (`LARP_FSR_VERSION`, e.g. `3.1` or `4.0`).
+fn pinned_version() -> Option<(u64, String)> {
+    static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            let asked = std::env::var("LARP_FSR_VERSION").ok().map(|v| v.trim().to_owned()).unwrap_or_default();
+            if asked.is_empty() || asked.eq_ignore_ascii_case("default") || asked.eq_ignore_ascii_case("auto") {
+                return None;
+            }
+            let offered = ffx::versions(ffx::CREATE_UPSCALE);
+            let found = select_fsr_version_id(&asked, &offered);
+            match &found {
+                Some((_, name)) => tracing::info!(asked, version = %name, "FSR: version pinned by LARP_FSR_VERSION"),
+                None => tracing::warn!(
+                    asked,
+                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+                    "FSR: LARP_FSR_VERSION names no version the card offers; the newest is taken"
+                ),
+            }
+            found
+        })
+        .clone()
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -247,29 +271,17 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
+    let pinned = pinned_version();
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = std::env::var("LARP_FSR_VERSION").ok().and_then(|want| {
-        let available = ffx::versions(ffx::CREATE_UPSCALE);
-        select_fsr_version_id(&want, &available).map(|(id, name)| {
-            tracing::info!(
-                requested = %want.trim(),
-                selected = %name,
-                id = format_args!("{id:#x}"),
-                "FSR: overriding upscaler version (LARP_FSR_VERSION)"
-            );
-            ffx::OverrideVersion {
-                header: Header::new(ffx::OVERRIDE_VERSION),
-                version_id: id,
-            }
-        })
-    });
-    if version.is_some() {
-        if let Some(ref mut ov) = override_desc {
-            version_desc.header.next = &mut ov.header;
-        }
+    let mut override_desc = ffx::OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        version_id: pinned.as_ref().map_or(0, |(id, _)| *id),
+    };
+    if pinned.is_some() {
+        override_desc.header.next = if version.is_some() { &mut version_desc.header } else { std::ptr::null_mut() };
+        backend.header.next = &mut override_desc.header;
+    } else if version.is_some() {
         backend.header.next = &mut version_desc.header;
-    } else if let Some(ref mut ov) = override_desc {
-        backend.header.next = &mut ov.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },

@@ -923,6 +923,14 @@ struct Structure {
     geom_sig: u64,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
+    /// Previous top-level `holds` kept alive while an in-place rebuild is recorded
+    /// but has not finished on the GPU yet, cleared by [`SwapShown::drop`].
+    prev_holds: Option<Arc<Holds>>,
+    /// Previous top-level `span` kept alive while an in-place rebuild is pending.
+    prev_span: Option<Arc<Span>>,
+    /// Monotonic generation of the build that last updated this record, matched
+    /// by [`SwapShown::drop`] before clearing `prev_holds`/`prev_span`.
+    build_gen: u64,
     /// A bottom level's copy of its positions, a top level's instance
     /// array (none for a bottom level whose copy was refused, or with no triangles).
     range: Option<Arc<Range>>,
@@ -1054,8 +1062,12 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
-/// Maps `s` at `at`.
-fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+/// Monotonic counter for [`Structure::build_gen`].
+static BUILD_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Maps `s` at `at`, returning any previous structure replaced so the caller
+/// can keep it alive until its command list finishes on the GPU.
+fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
@@ -1063,6 +1075,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
+    old
 }
 
 /// Takes the structure mapped at `at` out.
@@ -1447,8 +1460,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     {
         list.keep(&s.resource);
         keep_span(list, &s.span);
+        keep_span(list, &s.prev_span);
         if let Some(holds) = &s.holds {
             keep_holds(list, holds);
+        }
+        if let Some(prev) = &s.prev_holds {
+            keep_holds(list, prev);
         }
         if let Some(r) = &s.ranges {
             list.hold(Box::new(r.clone()));
@@ -2052,7 +2069,10 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
 /// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
 /// the slots of `dest` do not show it yet (its first build), they show it once `l`'s
 /// submission has finished ([`Remake`]), the empty top level until then; else they keep what
-/// it holds now.
+/// it held before until `l`'s submission has finished ([`SwapShown`]), then swap to the new
+/// bottom-level holds and retire the old ones. Deferring the in-place swap avoids dropping or
+/// retiring the previous TLAS's BLAS buffers/heaps while lists recorded before `l` executes
+/// (e.g. on deferred recording threads or in earlier submissions) still trace the old TLAS.
 fn shown_built(
     l: &HostList,
     dest: u64,
@@ -2060,46 +2080,105 @@ fn shown_built(
     gpu: u64,
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
+    build_gen: u64,
 ) {
-    {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
-            let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
-            );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
-            }
-            return;
-        }
+    let in_place = heap_slots()
+        .as_ref()
+        .is_some_and(|s| s.built.get(&dest).is_some_and(|b| b.gpu == gpu));
+    if in_place {
+        let span = span.clone();
+        let holds = holds.clone();
+        l.defer_host(move || {
+            crate::host::retire(SwapShown {
+                dest,
+                gpu,
+                span: span.clone(),
+                holds: holds.clone(),
+                build_gen,
+            });
+        });
+        return;
     }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {
         H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
-        crate::host::retire(Remake { dest, shown: Some(shown.clone()) });
+        crate::host::retire(Remake { dest, shown: Some(shown.clone()), build_gen });
     });
+}
+
+/// Dropped when the submission that rebuilt an in-place top level has finished:
+/// swaps `HEAP_SLOTS` to the new BLAS holds/span, retires the previous ones behind
+/// any still-in-flight submissions, and releases `prev_holds`/`prev_span` on `MAP[dest]`.
+struct SwapShown {
+    dest: u64,
+    gpu: u64,
+    span: Option<Arc<Span>>,
+    holds: Option<Arc<Holds>>,
+    build_gen: u64,
+}
+
+impl Drop for SwapShown {
+    fn drop(&mut self) {
+        let mut retired_holds = Vec::new();
+        let mut retired_spans = Vec::new();
+        if let Some(s) = heap_slots().as_mut()
+            && s.built.get(&self.dest).is_some_and(|b| b.gpu == self.gpu)
+        {
+            let shown = s.built.get_mut(&self.dest).into_iter().chain(
+                s.by_handle
+                    .values_mut()
+                    .filter(|(t, _)| *t == self.dest)
+                    .filter_map(|(_, now)| now.as_mut()),
+            );
+            for now in shown.filter(|n| n.gpu == self.gpu) {
+                if let Some(old) = std::mem::replace(&mut now.holds, self.holds.clone()) {
+                    retired_holds.push(old);
+                }
+                if let Some(old) = std::mem::replace(&mut now.span, self.span.clone()) {
+                    retired_spans.push(old);
+                }
+            }
+        }
+        let prev = map().as_mut().and_then(|m| {
+            let entry = m.get_mut(&self.dest)?;
+            (entry.build_gen == self.build_gen)
+                .then(|| (entry.prev_holds.take(), entry.prev_span.take()))
+        });
+        for old in retired_holds {
+            crate::host::retire(old);
+        }
+        for old in retired_spans {
+            crate::host::retire(old);
+        }
+        if let Some((Some(old), span)) = prev {
+            crate::host::retire((old, span));
+        } else if let Some((None, Some(span))) = prev {
+            crate::host::retire(span);
+        }
+    }
 }
 
 /// Dropped when the submission that builds a top level has finished: the slots of `dest` show it.
 struct Remake {
     dest: u64,
     shown: Option<Shown>,
+    build_gen: u64,
 }
 
 impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
+        let prev = map().as_mut().and_then(|m| {
+            let entry = m.get_mut(&self.dest)?;
+            (entry.build_gen == self.build_gen)
+                .then(|| (entry.prev_holds.take(), entry.prev_span.take()))
+        });
+        if let Some((old_h, old_s)) = prev
+            && (old_h.is_some() || old_s.is_some())
+        {
+            crate::host::retire((old_h, old_s));
+        }
         let handles: Vec<u64> = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
@@ -2190,8 +2269,12 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             if let Some(s) = m.get(title).filter(|s| s.top) {
                 list.keep(&s.resource);
                 keep_span(list, &s.span);
+                keep_span(list, &s.prev_span);
                 if let Some(holds) = &s.holds {
                     keep_holds(list, holds);
+                }
+                if let Some(prev) = &s.prev_holds {
+                    keep_holds(list, prev);
                 }
             }
         }
@@ -2740,7 +2823,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
-        put(
+        if let Some(old) = put(
             m,
             dest,
             Structure {
@@ -2754,13 +2837,18 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 build_flags,
                 geom_sig,
                 holds,
+                prev_holds: None,
+                prev_span: None,
+                build_gen: BUILD_GEN.fetch_add(1, Ordering::Relaxed),
                 range,
                 ranges,
                 compactable,
                 compacted,
                 updated,
             },
-        );
+        ) {
+            l.hold(Box::new(old));
+        }
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -3513,8 +3601,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // The decoders can read title shader writes, just like the builds.
         // SAFETY: an open list and a live buffer.
         let base = unsafe {
-            // Scoped to the decoded-inputs buffer the passes below write.
-            l.list.ResourceBarrier(&[resource_uav_barrier(&out)]);
+            // Global UAV barrier: the decoders read title vertex/index buffers
+            // whose prior compute writes (skinning/deformation) are not known
+            // by resource.
+            l.list.ResourceBarrier(&[uav_barrier()]);
             out.GetGPUVirtualAddress()
         };
         let mut at = 0u64;
@@ -3564,7 +3654,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if j.decodes.is_empty() && j.positions.is_empty() {
                 return true;
             }
-            map().as_mut().and_then(|m| gone(m, j.dest));
+            if let Some(old) = map().as_mut().and_then(|m| gone(m, j.dest)) {
+                l.hold(Box::new(old));
+            }
             false
         });
     }
@@ -3624,11 +3716,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             match synchronize {
                 InstanceWait::None => {}
-                // Scoped to this dispatch's writes: the pool instance array, the
-                // instances buffer, and (bound on the first dispatch) the counts.
-                InstanceWait::PriorWork => {
-                    l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &out, &ready.counts]))
-                }
+                // Global UAV barrier: the instance pass reads the title's
+                // instance descriptor buffer (`source`), which prior compute
+                // shaders may have written.
+                InstanceWait::PriorWork => l.list.ResourceBarrier(&[uav_barrier()]),
                 InstanceWait::SameArray => l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]),
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
@@ -3667,22 +3758,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
-    // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
-    // ([`shown_built`]), once the builds are recorded.
+    // The top levels built (dest, buffer, address, span, holds, build_gen): the heap slots that
+    // show them ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
-    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>, u64)> = Vec::new();
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top && job.count > 0 && job.array.is_none() {
                 // No room for its instance array (counted).
-                map().as_mut().and_then(|m| gone(m, job.dest));
+                if let Some(old) = map().as_mut().and_then(|m| gone(m, job.dest)) {
+                    l.hold(Box::new(old));
+                }
                 continue;
             }
             if job.top && job.count > 0 && instances.is_none() {
                 Refusal::NoCopy.count();
-                map().as_mut().and_then(|m| gone(m, job.dest));
+                if let Some(old) = map().as_mut().and_then(|m| gone(m, job.dest)) {
+                    l.hold(Box::new(old));
+                }
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
@@ -3748,11 +3843,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
-                gone(m, job.dest);
+                if let Some(old) = gone(m, job.dest) {
+                    l.hold(Box::new(old));
+                }
                 continue;
             };
             if updating && !m.get(&job.dest).is_some_and(|s| s.gpu == gpu && s.top == job.top && s.updatable) {
-                gone(m, job.dest);
+                if let Some(old) = gone(m, job.dest) {
+                    l.hold(Box::new(old));
+                }
                 continue;
             }
             // In a reserved block the build writes only bytes its span was taken for at the call
@@ -3764,7 +3863,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
+                    if let Some(old) = gone(m, job.dest) {
+                        l.hold(Box::new(old));
+                    }
                     continue;
                 }
             }
@@ -3774,7 +3875,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // than the title gave it)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
+                    if let Some(old) = gone(m, job.dest) {
+                        l.hold(Box::new(old));
+                    }
                     continue;
                 }
                 Some((at, _)) => Ok(at),
@@ -3842,8 +3945,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (p.clone(), slots - 1)
             });
             let at = slot.as_ref().map(|s| s.1);
+            let build_gen = BUILD_GEN.fetch_add(1, Ordering::Relaxed);
+            let (prev_holds, prev_span) = if job.top {
+                m.get(&job.dest)
+                    .filter(|s| s.top && s.gpu == gpu)
+                    .map_or((None, None), |s| (s.holds.clone(), s.span.clone()))
+            } else {
+                (None, None)
+            };
             if job.top {
-                tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
+                tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone(), build_gen));
             }
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
@@ -3857,7 +3968,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (slot, None, false)
             };
             let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
-            put(
+            if let Some(old) = put(
                 m,
                 job.dest,
                 Structure {
@@ -3871,13 +3982,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     build_flags: flags & !0x20,
                     geom_sig,
                     holds,
+                    prev_holds,
+                    prev_span,
+                    build_gen,
                     range,
                     ranges,
                     compactable: stored_compactable,
                     compacted,
                     updated,
                 },
-            );
+            ) {
+                l.hold(Box::new(old));
+            }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -3953,7 +4069,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
-                m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
+                if let Some(old) = m.as_mut().and_then(|m| gone(m, jobs[*k].dest)) {
+                    l.hold(Box::new(old));
+                }
             }
             if !instances_prepared.arrays.is_empty() {
                 // SAFETY: an open list with instance array writes to finish.
@@ -3970,7 +4088,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // batch. Reuse their barriers at every split and after the last build.
     let mut barriers = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
     let scoped_len = barriers.len();
-    let before = before_builds(&mut barriers, passes, post.as_ref().map(|p| {
+    // Whether any build's scratch is the title's (its resource is not known
+    // here, so barriers that must order scratch reuse stay global).
+    let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+    // Without a preparation pass the first barrier is global, not scoped: the
+    // builds read title geometry buffers and may use the title's scratch,
+    // neither of whose resources are known here (vodka-rdna 1.4.1-pre.2).
+    let mut first = vec![uav_barrier()];
+    let before = before_builds(&mut first, passes, post.as_ref().map(|p| {
         transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     }));
     if !before.is_empty() {
@@ -3991,9 +4116,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        // Whether any build's scratch is the title's (its resource is not
-        // known here, so an inter-build barrier then stays global).
-        let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
         let global = uav_barrier();
         let between = between_builds(&barriers, &global, title_scratch);
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
@@ -4021,13 +4143,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         // Scoped to the built structures (and the layer's scratch, when ours):
         // their writes are what later ray tracing and copies read.
+        // Global instead when any build used the title's scratch, so later title
+        // passes cannot overwrite it while a build still reads or writes it
+        // (vodka-rdna 1.4.1-pre.2).
+        if title_scratch {
+            barriers.clear();
+            barriers.push(uav_barrier());
+        }
         if let Some(p) = &post {
             barriers.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
         l4.ResourceBarrier(&barriers);
     }
-    for (dest, resource, gpu, span, holds) in &tops {
-        shown_built(l, *dest, resource, *gpu, span, holds);
+    for (dest, resource, gpu, span, holds, build_gen) in &tops {
+        shown_built(l, *dest, resource, *gpu, span, holds, *build_gen);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {

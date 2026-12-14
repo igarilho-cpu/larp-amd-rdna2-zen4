@@ -42,3 +42,5 @@ node_modules/
 /target-znver4/
 /target-znver4-pgo1/
 /target-znver4-pgo2/
+/target-znver3-pgo1/
+/target-znver3-pgo2/
