@@ -2235,7 +2235,7 @@ fn check_compaction() {
     }
     // Under pressure we can retry on the next frame if a worker is
     // publishing a change. Never stall a submission for optional upkeep.
-    if let Ok(mut guard) = MIPS.try_lock()
+    if let Ok(mut guard) = MIPS.try_write()
         && let Some(m) = guard.as_mut()
     {
         let (moved, dropped, refused) = compact(m, &sparse);
@@ -2458,9 +2458,11 @@ struct Unsent {
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads; bytes are
+// immutable after detile and only read while the handles' lock keeps `_buffer`
+// alive (dropping it takes the write lock, vodka 0.7.3).
 unsafe impl Send for Unsent {}
+unsafe impl Sync for Unsent {}
 
 thread_local! {
     /// The loaded textures handed out on this thread since its last place

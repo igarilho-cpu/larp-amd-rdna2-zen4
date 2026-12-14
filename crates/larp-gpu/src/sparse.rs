@@ -693,7 +693,7 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs};
+    use super::{IDLE_US, TileRun, coalesce_runs, parse_defer};
 
     #[test]
     fn rt_defer_unmap_values() {
