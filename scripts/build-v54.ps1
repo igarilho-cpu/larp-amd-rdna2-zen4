@@ -115,7 +115,7 @@ if ($text.IndexOf("VODKA-BUILD-ID:$id;") -lt 0) { throw "The exe does not carry 
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
 Write-Host ("=== OK in {0:n1} min: {1}" -f $sw.Elapsed.TotalMinutes, $exe)
 Write-Host "    VODKA-BUILD-ID:$id;  SHA256 $hash"
-$newMap = Get-ChildItem -LiteralPath (Join-Path $outDir 'deps') -Filter 'vodka-*.map' -File -ErrorAction SilentlyContinue |
+$newMap = Get-ChildItem -LiteralPath (Join-Path $outDir 'deps') -Filter 'vodka*.map' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^vodka(-[0-9a-f]+)?\.map$' } |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($newMap) {
     Copy-Item -LiteralPath $newMap.FullName -Destination $map -Force

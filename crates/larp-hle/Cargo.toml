@@ -60,6 +60,8 @@ windows-sys = { workspace = true, features = [
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
+# Zen 3 builds: no AVX-512 code linked outside the detiler (`apps/larp` `zen3-strict`).
+zen3-strict = ["larp-deflate/no_avx512"]
 
 [lints]
 workspace = true

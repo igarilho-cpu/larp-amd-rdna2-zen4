@@ -50,8 +50,10 @@ aftermath = ["larp-hle/aftermath"]
 # Silicon-Limit Zen 3 build (`scripts/build-v54.ps1 -Profile zen3`): no AVX-512
 # code may ship outside the detiler's whitelisted kernels
 # (`scripts/verify-no-avx512.ps1`). blake3 otherwise links its AVX-512
-# assembly behind a runtime CPUID branch.
-zen3-strict = ["blake3/no_avx512"]
+# assembly behind a runtime CPUID branch (its `no_avx512` only skips the
+# branch, the assembly stays linked: `pure` leaves it out, its SSE4.1/AVX2
+# paths become Rust intrinsics), and libdeflate its AVX-512 VNNI Adler-32.
+zen3-strict = ["blake3/pure", "larp-hle/zen3-strict"]
 
 [lints]
 workspace = true

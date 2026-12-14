@@ -15,7 +15,12 @@ fn main() {
         panic!("libdeflate: no sources at {} (set LARP_DEFLATE_SRC)", root.display());
     }
     let lib = root.join("lib");
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    if std::env::var_os("CARGO_FEATURE_NO_AVX512").is_some() {
+        // Its own switch for an assembler without AVX512VNNI: neither AVX-512 Adler-32 is built.
+        build.define("LIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_AVX512VNNI", None);
+    }
+    build
         .include(&root)
         // (Its atomics, `stdatomic.h`, need C11: `/std:c11` under MSVC.)
         .std("c11")

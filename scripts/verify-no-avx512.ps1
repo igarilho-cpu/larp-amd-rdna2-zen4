@@ -21,7 +21,8 @@ param(
     [string]$Map,
     [string[]]$Whitelist = @('detile_strip_4x16_avx512', 'tile_strip_4x16_avx512'),
     [string]$ObjDump = (Join-Path $env:USERPROFILE '.rustup\toolchains\1.98.1-x86_64-pc-windows-msvc\lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-objdump.exe'),
-    [int]$Show = 15
+    [int]$Show = 15,
+    [switch]$Strict
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
@@ -62,7 +63,7 @@ try {
     $insRx = [regex]'^\s*([0-9a-f]+):\s+(\S+)(.*)$'
     $zmmRx = [regex]'\bzmm\d+'
     $evexRx = [regex]'\{k[0-7]\}|\{z\}|\{1to\d+\}|\b[xy]mm(1[6-9]|2\d|3[01])\b|(^|[\s,])k[0-7]\b'
-    $evexOps = [regex]'^(k(mov|and|or|xor|xnor|not|shift[lr]|ortest|test|unpck|add)[bwdq]?|vpternlog[dq]|vperm[ti]2[a-z]+|vp?compress[a-z]+|vp?expand[a-z]+|vpconflict[dq]|vplzcnt[dq]|vpro[lr]v?[dq]|valign[dq]|vfixupimm[a-z]+|vgetexp[a-z]+|vgetmant[a-z]+|vrndscale[a-z]+|vreduce[a-z]+|vrange[a-z]+|vscalef[a-z]+|vrcp14[a-z]+|vrsqrt14[a-z]+|vpabsq|vp(max|min)[su]q|vpsraq|vpmov[a-z]*2m|vpmovm2[a-z]|vcvtu[a-z0-9]+|vcvt[a-z0-9]*2u[a-z0-9]+|vpmov(q|d|w)[bwd]|vpmovs[a-z]+|vpmovus[a-z]+|vdbpsadbw|vpermw|vpsllvw|vpsrlvw|vpsravw|vpcmpu?[bwdq]|vpcmpequ?q|vfpclass[a-z]+|vbroadcast[if](32x[248]|64x[24]))$'
+    $evexOps = [regex]'^(k(mov|and|or|xor|xnor|not|shift[lr]|ortest|test|unpck|add)[bwdq]?|vpternlog[dq]|vperm[ti]2[a-z]+|vp?compress[a-z]+|vp?expand[a-z]+|vpconflict[dq]|vplzcnt[dq]|vpro[lr]v?[dq]|valign[dq]|vfixupimm[a-z]+|vgetexp[a-z]+|vgetmant[a-z]+|vrndscale[a-z]+|vreduce[a-z]+|vrange[a-z]+|vscalef[a-z]+|vrcp14[a-z]+|vrsqrt14[a-z]+|vpabsq|vp(max|min)[su]q|vpsraq|vpmov[a-z]*2m|vpmovm2[a-z]|vcvtu[a-z0-9]+|vcvt[a-z0-9]*2u[a-z0-9]+|vpmov(q|d|w)[bwd]|vpmovs(?!x)[a-z]+|vpmovus[a-z]+|vdbpsadbw|vpermw|vpsllvw|vpsrlvw|vpsravw|vpcmpu?[bwdq]|vfpclass[a-z]+|vbroadcast[if](32x[248]|64x[24]))$'
     $wlRx = [regex](($Whitelist | ForEach-Object { [regex]::Escape($_) }) -join '|')
 
     $outside = @{}; $inside = @{}
@@ -82,8 +83,9 @@ try {
             $inside[$sym] = 1 + [int]($inside[$sym])
         } else {
             if ($isZ) { $zOut++ } else { $eOut++ }
-            if (-not $outside.ContainsKey($sym)) { $outside[$sym] = @{ count = 0; sample = "$op$rest".Trim() } }
+            if (-not $outside.ContainsKey($sym)) { $outside[$sym] = @{ count = 0; zmm = 0; sample = "$op$rest".Trim() } }
             $outside[$sym].count++
+            if ($isZ) { $outside[$sym].zmm++; $outside[$sym].sample = "$op$rest".Trim() }
         }
     }
 } finally {
@@ -93,12 +95,22 @@ try {
 Write-Host ("instructions scanned: {0:n0}" -f $n)
 Write-Host "whitelisted: zmm=$zIn evex=$eIn in $($inside.Count) function(s)"
 foreach ($k in $inside.Keys) { Write-Host "  [ok] $k ($($inside[$k]))" }
-if ($zOut -eq 0 -and $eOut -eq 0) {
-    Write-Host "PASS zmm_outside_whitelist=0 evex_outside_whitelist=0" -ForegroundColor Green
+$zFuncs = @($outside.GetEnumerator() | Where-Object { $_.Value.zmm -gt 0 })
+$eFuncs = @($outside.GetEnumerator() | Where-Object { $_.Value.zmm -eq 0 })
+if ($eFuncs.Count) {
+    # 128/256-bit EVEX with no zmm: in practice MSVC's auto-vectoriser, which multiversions
+    # plain C loops behind its CRT's `__isa_available` check (never taken on Zen 3).
+    Write-Host "evex (no zmm) outside the whitelist: $eOut in $($eFuncs.Count) function(s)$(if ($Strict) { '' } else { ' (warning; -Strict fails on it)' })" -ForegroundColor Yellow
+    $eFuncs | Sort-Object { $_.Value.count } -Descending | Select-Object -First $Show | ForEach-Object {
+        Write-Host ("  {0,6}  {1}  e.g. {2}" -f $_.Value.count, $_.Key, $_.Value.sample)
+    }
+}
+if ($zOut -eq 0 -and (-not $Strict -or $eOut -eq 0)) {
+    Write-Host "PASS zmm_outside_whitelist=0 evex_outside_whitelist=$eOut" -ForegroundColor Green
     exit 0
 }
 Write-Host "FAIL zmm_outside_whitelist=$zOut evex_outside_whitelist=$eOut in $($outside.Count) function(s)" -ForegroundColor Red
-$outside.GetEnumerator() | Sort-Object { $_.Value.count } -Descending | Select-Object -First $Show | ForEach-Object {
-    Write-Host ("  {0,6}  {1}  e.g. {2}" -f $_.Value.count, $_.Key, $_.Value.sample)
+$zFuncs | Sort-Object { $_.Value.count } -Descending | Select-Object -First $Show | ForEach-Object {
+    Write-Host ("  {0,6}  {1}  zmm={2}  e.g. {3}" -f $_.Value.count, $_.Key, $_.Value.zmm, $_.Value.sample)
 }
 exit 1

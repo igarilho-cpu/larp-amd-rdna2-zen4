@@ -9,6 +9,11 @@ publish.workspace = true
 build = "build.rs"
 links = "deflate"
 
+[features]
+# Leaves libdeflate's AVX-512 VNNI Adler-32 out (the AVX2 / AVX-VNNI ones stay): for builds that
+# must link no AVX-512 code (`apps/larp` `zen3-strict`).
+no_avx512 = []
+
 [build-dependencies]
 cc = "1"
 
