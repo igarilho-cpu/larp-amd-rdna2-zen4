@@ -37,6 +37,3 @@ node_modules/
 # The shipped list of the game's pipelines is the owner's to add; its shaders never.
 /pipelines-list/*.bin
 /pipelines-list/*.txt
-
-/target-znver3/
-/target-znver4/
