@@ -26,6 +26,9 @@ larp-deflate = { path = "crates/larp-deflate" }
 larp-opus = { path = "crates/larp-opus" }
 
 # External crates
+# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0; vodka 0.7.3 #470). Verify cache parity
+# (crates/larp-formats/src/bcpack/parity.rs) before updating.
+fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }

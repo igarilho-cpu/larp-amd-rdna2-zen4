@@ -631,11 +631,20 @@ pub(crate) struct Mips {
     store: Store,
 }
 
-static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+/// The handles' table. A `RwLock` (vodka 0.7.3): the questions the storage and view paths ask
+/// of it ([`with_mips_read`]: a read's destination, whether a handle wants reads or is
+/// loaded) no longer wait on each other, only on a change.
+static MIPS: std::sync::RwLock<Option<Mips>> = std::sync::RwLock::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
+}
+
+/// The table read alone (`None`: nothing made yet, which answers as an empty one).
+fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
+    let g = MIPS.read().unwrap_or_else(|e| e.into_inner());
+    f(g.as_ref())
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -679,6 +688,24 @@ fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 }
 
 /// [`record`], in the handles' slots alone (beside the store).
+/// [`record`], read alone.
+fn record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
+    let slot = m.slots.get(index as usize).ok_or(UNKNOWN)?;
+    if generation == 0 {
+        return Err(UNKNOWN);
+    }
+    if slot.generation != generation {
+        return Err(STALE);
+    }
+    slot.record.as_ref().ok_or(STALE)
+}
+
+/// [`mip_record`], read alone.
+fn mip_record_ref(m: &Mips, handle: u64) -> Result<&Record, usize> {
+    record_ref(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
+}
+
 fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     let (index, generation) = parts(handle).ok_or(UNKNOWN)?;
     let slot = slots.get_mut(index as usize).ok_or(UNKNOWN)?;
@@ -840,7 +867,7 @@ pub fn set_levels(handle: u64, first: u32) {
 /// [`kept_check`], which reads it to compare). A handle not known reads, as
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
         Err(_) => true,
     })
@@ -949,7 +976,7 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
             premise(kind, || format!("reads_pending({handle:#x})"));
@@ -1017,7 +1044,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
-    with_mips(|m| match record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
             if crate::resource::placed_desc_key(resource) != r.key {
@@ -1073,7 +1100,8 @@ pub fn destination(at: usize, len: usize) -> Destination {
         return Destination::Title;
     }
     let end = at.saturating_add(len);
-    let found = with_mips(|m| {
+    let found = with_mips_read(|m| {
+        let Some(m) = m else { return Some(Destination::Title) };
         let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
@@ -1823,7 +1851,7 @@ pub struct CpuImage {
 /// The plain image of level 0 kept for a handle handed out with
 /// [`Range::cpu_read`]; none while level 0 has not been detiled for it.
 pub fn cpu_image(handle: u64) -> Option<CpuImage> {
-    with_mips(|m| match mip_record(m, handle) {
+    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.cpu_image.clone(),
         Err(kind) => {
             premise(kind, || format!("cpu_image({handle:#x})"));
@@ -2675,7 +2703,7 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
 
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
-    with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+    with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok_and(|r| r.loaded.is_some())))
 }
 
 /// Whether the texture's memory field names loaded handle `handle`: true
@@ -3216,7 +3244,9 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
     if notes.is_empty() {
         return Vec::new();
     }
-    let live: Vec<bool> = with_mips(|m| notes.iter().map(|&(h, ..)| record(m, h).is_ok_and(|r| r.loaded.is_some())).collect());
+    let live: Vec<bool> = with_mips_read(|m| {
+        notes.iter().map(|&(h, ..)| m.is_some_and(|m| record_ref(m, h).is_ok_and(|r| r.loaded.is_some()))).collect()
+    });
     let mut ranges = Vec::with_capacity(notes.len());
     for (&(_, at, len), live) in notes.iter().zip(live) {
         if !crate::pager::in_arena(at, len.max(1)) {

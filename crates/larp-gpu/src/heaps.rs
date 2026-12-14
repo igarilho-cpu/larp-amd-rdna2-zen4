@@ -254,6 +254,7 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
 /// Trim one cold spare per tick, or all empty uploads under memory pressure.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
+    crate::detile_gpu::trim_idle();
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
@@ -279,32 +280,121 @@ pub(crate) fn second() {
         }
     }
     if !retired.is_empty() {
-        retire_uploads(retired);
+        retire_heaps(retired.into_iter().map(|h| (Kind::Upload, h)).collect());
     }
 }
 
-/// Releasing a 128 MiB heap may block in the driver. Keep the sweep off the
-/// presentation thread, with a bounded backlog and a synchronous fallback.
-fn retire_uploads(heaps: Vec<Heap>) {
-    use std::sync::{OnceLock, mpsc};
-    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<Heap>>>> = OnceLock::new();
-    let release_all = |batch: Vec<Heap>| {
-        for heap in batch {
-            release(Kind::Upload, Some(heap));
-        }
-    };
-    let worker = REAPER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new().name("larp-upload-release".into())
-            .spawn(move || rx.into_iter().for_each(release_all)).ok().map(|_| tx)
-    });
-    match worker {
-        Some(tx) => match tx.try_send(heaps) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) => release_all(batch),
-        },
-        None => release_all(heaps),
+/// The most heap bytes waiting for the release thread (vodka 0.7.3): a queue
+/// slot alone can hold several 128 MiB heaps, and each is charged until its
+/// destruction is done.
+const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+/// Batches the release thread holds at most.
+const REAPER_QUEUE: usize = 8;
+/// Heap bytes waiting for the release thread now.
+static DEFERRED_PENDING: AtomicU64 = AtomicU64::new(0);
+/// Releases taken by the thread, and those done in place (no headroom: the card at or over its
+/// target, the backlog full, or the thread missing), for the card memory summary.
+static RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Heap bytes reserved for the release thread, given back when their batch is done.
+struct Deferred {
+    bytes: u64,
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        DEFERRED_PENDING.fetch_sub(self.bytes, Ordering::Relaxed);
     }
+}
+
+/// A reservation of `bytes` for the release thread, while the backlog stays within
+/// [`MAX_DEFERRED_BYTES`] and the card is under its target (over it, what is freed must be
+/// freed now).
+fn reserve_release(bytes: u64, card: Option<crate::cardmem::Figures>) -> Option<Deferred> {
+    if card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+        return None;
+    }
+    DEFERRED_PENDING
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
+        })
+        .ok()?;
+    Some(Deferred { bytes })
+}
+
+/// Heaps to release, their reservation dropped after the last.
+struct ReleaseBatch {
+    heaps: Vec<(Kind, Heap)>,
+    _reservation: Option<Deferred>,
+}
+
+impl Drop for ReleaseBatch {
+    fn drop(&mut self) {
+        for (kind, heap) in self.heaps.drain(..) {
+            release(kind, Some(heap));
+        }
+    }
+}
+
+/// Releasing a 128 MiB heap may block in the driver (WDDM destruction, tens of milliseconds
+/// on a translator or the presentation thread). With headroom the heaps go to the
+/// below-normal `larp-heap-release` thread (vodka 0.7.3); else, or with its backlog full,
+/// they are released here, off the pool lock.
+fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
+    use std::sync::{OnceLock, mpsc};
+    static REAPER: OnceLock<Option<mpsc::SyncSender<ReleaseBatch>>> = OnceLock::new();
+    if heaps.is_empty() {
+        return;
+    }
+    let bytes = heaps.iter().map(|(_, h)| h.size).sum();
+    let Some(reservation) = reserve_release(bytes, crate::cardmem::figures()) else {
+        RELEASED[1].fetch_add(heaps.len() as u64, Ordering::Relaxed);
+        drop(ReleaseBatch { heaps, _reservation: None });
+        return;
+    };
+    let n = heaps.len() as u64;
+    let batch = ReleaseBatch { heaps, _reservation: Some(reservation) };
+    let worker = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<ReleaseBatch>(REAPER_QUEUE);
+        std::thread::Builder::new()
+            .name("larp-heap-release".into())
+            .spawn(move || {
+                // SAFETY: lowers only this thread's priority, so a teardown in the driver
+                // never preempts the title's or the translators' threads.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                rx.into_iter().for_each(drop);
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match worker.as_ref().map(|tx| tx.try_send(batch)) {
+        Some(Ok(())) => {
+            RELEASED[0].fetch_add(n, Ordering::Relaxed);
+        }
+        Some(Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch))) => {
+            RELEASED[1].fetch_add(n, Ordering::Relaxed);
+            drop(batch);
+        }
+        // No thread: the batch was dropped in the map above, released here.
+        None => {
+            RELEASED[1].fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Heaps released by the `larp-heap-release` thread and in place, and the bytes waiting for
+/// the thread now, for the card memory summary.
+pub(crate) fn release_counts() -> [u64; 3] {
+    [
+        RELEASED[0].load(Ordering::Relaxed),
+        RELEASED[1].load(Ordering::Relaxed),
+        DEFERRED_PENDING.load(Ordering::Relaxed),
+    ]
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -482,8 +572,11 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
-    release(kind, released);
+    // Released outside the lock: the host's release of the heap, by the release thread when
+    // there is headroom.
+    if let Some(h) = released {
+        retire_heaps(vec![(kind, h)]);
+    }
 }
 
 fn release(kind: Kind, released: Option<Heap>) {
@@ -534,9 +627,8 @@ pub(crate) fn trim_idle_card_spare() {
             }
         }
     }
-    for (kind, h) in released {
-        release(kind, Some(h));
-    }
+    // Over the target there is no headroom: `retire_heaps` releases them here, at once.
+    retire_heaps(released);
 }
 
 #[cfg(test)]

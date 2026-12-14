@@ -554,6 +554,11 @@ impl Recording {
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut back: This = std::ptr::null();
         loop {
+            // Demand (#2091): a translator raises itself while a submission is blocked on this
+            // recording (checked at each chunk), and drops back once it is done with it.
+            if self.waiters.load(Acquire) != 0 {
+                demand_boost(true);
+            }
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
@@ -696,12 +701,80 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
+/// Translator priority (`LARP_THIN_PRIORITY`, port of vodka 0.7.3 #2091):
+/// - `AboveNormal` (unset, `1`, `on`, `above`, `always`: this layer's former behaviour): every
+///   translator at `ABOVE_NORMAL` all the time.
+/// - `Demand` (`demand`, `auto`): `NORMAL` at rest, so translating lists ahead never preempts the
+///   title's job and recording threads on a 6C/8C processor; `ABOVE_NORMAL` only while it
+///   translates a recording a submission is blocked on, and those are taken first.
+/// - `Normal` (`0`, `normal`, `off`): `NORMAL` at all times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityMode {
+    Normal,
+    Demand,
+    AboveNormal,
+}
+
+impl PriorityMode {
+    fn parse(asked: Option<&str>) -> Self {
+        match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "normal" | "off" | "false" | "no") => Self::Normal,
+            Some("demand" | "auto") => Self::Demand,
+            _ => Self::AboveNormal,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Demand => "demand (normal, above_normal for blocked submissions)",
+            Self::AboveNormal => "above_normal",
+        }
+    }
+}
+
+fn priority_mode() -> PriorityMode {
+    static MODE: std::sync::OnceLock<PriorityMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+}
+
+thread_local! {
+    /// This translator runs at `ABOVE_NORMAL` for a blocked submission (`Demand`).
+    static BOOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Under `Demand`, puts this translator thread at `ABOVE_NORMAL` (`on`) or back at `NORMAL`; a
+/// call that changes nothing makes no system call. Nothing on other threads (a submitter that
+/// translates a recording itself keeps its own priority) or in the other modes.
+fn demand_boost(on: bool) {
+    if priority_mode() != PriorityMode::Demand || !TRANSLATOR.get() || BOOSTED.get() == on {
+        return;
+    }
+    BOOSTED.set(on);
+    // SAFETY: plain call on our own translator thread.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let prio = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
+    }
+}
+
+/// The next recording to translate: the first one a submission is blocked on, else the oldest.
+fn next_ready(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
+    if priority_mode() == PriorityMode::Demand
+        && let Some(at) = ready.iter().position(|r| r.waiters.load(Acquire) != 0)
+    {
+        return ready.remove(at);
+    }
+    ready.pop_front()
+}
+
 fn start() {
     let n = threads();
-    let boost_prio = !matches!(
-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
+    let mode = priority_mode();
+    let boost_prio = mode == PriorityMode::AboveNormal;
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -713,8 +786,10 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
-            if boost_prio {
+            if mode != PriorityMode::Normal {
                 crate::host::disable_thread_power_throttling();
+            }
+            if boost_prio {
                 // SAFETY: plain call on our own translator thread.
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -727,13 +802,17 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = ready.pop_front() {
+                        if let Some(r) = next_ready(&mut ready) {
                             break r;
                         }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                if recording.waiters.load(Acquire) != 0 {
+                    demand_boost(true);
+                }
                 recording.run_guarded();
+                demand_boost(false);
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
@@ -742,7 +821,7 @@ fn start() {
     }
     tracing::info!(
         threads = n,
-        priority = if boost_prio { "above_normal" } else { "normal" },
+        priority = mode.label(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
@@ -1908,5 +1987,23 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+}
+
+#[cfg(test)]
+mod priority_mode_tests {
+    use super::PriorityMode;
+
+    #[test]
+    fn thin_priority_modes_parse() {
+        for asked in [None, Some(""), Some("1"), Some("above"), Some("always"), Some("x")] {
+            assert_eq!(PriorityMode::parse(asked), PriorityMode::AboveNormal, "{asked:?}");
+        }
+        for asked in ["demand", " Demand ", "auto"] {
+            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Demand, "{asked}");
+        }
+        for asked in ["0", "normal", "OFF"] {
+            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Normal, "{asked}");
+        }
     }
 }
