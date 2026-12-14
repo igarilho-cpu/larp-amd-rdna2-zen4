@@ -290,6 +290,18 @@ pub(crate) fn render_ratio() -> Option<f32> {
     (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
+/// The render-to-output width ratio the selected upscaler (DLSS, FSR or XeSS)
+/// runs at, as asked: for the samplers the title makes before its first frame
+/// reset measures it. `None`: the title's own upscaler.
+pub(crate) fn selected_ratio() -> Option<f32> {
+    let selected = selection();
+    if !wanted() || NOT_USED.get().is_some() || upscaler_of(selected) == OWN {
+        return None;
+    }
+    let ratio = f32::from_bits(selected as u32);
+    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {

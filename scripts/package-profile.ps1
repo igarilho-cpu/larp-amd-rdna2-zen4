@@ -4,12 +4,12 @@ Silicon-Limit v5.4: builds the portable package of one hardware profile (gate G-
 .DESCRIPTION
 Assembles <OutDir>\Larp-v5.4-<profile>\ and <OutDir>\Larp-v5.4-<profile>.zip from an allowlist:
   bin\larp.exe                  the profile's vodka.exe (-Exe; default: the PGO build if present, else release)
-  bin\launch.ps1                dist\launch.ps1 (this repo)
+  bin\launch.ps1                packaging\launch.ps1 (this repo)
   bin\D3D12\D3D12Core.dll       from -RuntimeBin (never d3d12SDKLayers.dll: debug layer only)
   bin\fsr\, fsr-full\, fsr-lite\, fsr-models.json   (fsr-full/lite provisioned by setup-fsr4-models.ps1)
   bin\shader-replace\           VODKA 0.6.1 replacement shaders, from -RuntimeBin (read only)
   bin\SDL3.dll, msvcp140.dll, vcruntime140*.dll, configure.ps1   from -RuntimeBin
-  everything in dist\profiles\<profile>\ (user.env, options.ini, user.ps1, .cmd, settings presets,
+  everything in packaging\profiles\<profile>\ (user.env, options.ini, user.ps1, .cmd, settings presets,
   LEIA-ME), data\7952987A\settings.ini from the profile's settings.ini, LICENSE.txt
 The output folder must be new (or one this script made before: it carries .vodka-package): packages
 already in pacotes-para-envio are never touched. Afterwards the zip is re-read and the gate fails if it
@@ -106,8 +106,8 @@ if ($Verify) {
 }
 
 # ---- build ----
-$profileDir = Join-Path $repo "dist\profiles\$Profile"
-$launch = Join-Path $repo 'dist\launch.ps1'
+$profileDir = Join-Path $repo "packaging\profiles\$Profile"
+$launch = Join-Path $repo 'packaging\launch.ps1'
 foreach ($p in @($profileDir, $launch, $RuntimeBin)) { if (-not (Test-Path -LiteralPath $p)) { throw "Missing $p" } }
 if (-not $Exe) {
     $pgo = Join-Path $repo "target-$cpu-pgo2\release\vodka.exe"

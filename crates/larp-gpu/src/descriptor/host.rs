@@ -1356,23 +1356,35 @@ impl HostHeap {
     /// `host::retire`. Called when an old alias-pool reservation is replaced on
     /// frame reset so stale slots cannot pin the old alias-pool heap in VRAM.
     pub(crate) fn purge_ended_title_slots(&self) -> usize {
+        self.purge_ended_title_slots_in(0, usize::MAX).0
+    }
+
+    /// [`Self::purge_ended_title_slots`] over the slots from `from`, `len` of them at most
+    /// (`LARP_SWEEP_STALE_KEPT`'s budgeted sweep): the slots cleared, and where the next
+    /// window starts (0 past the end).
+    pub(crate) fn purge_ended_title_slots_in(&self, from: usize, len: usize) -> (usize, usize) {
         if self.sampler {
-            return 0;
+            return (0, 0);
         }
         let limit = (self.count as usize).min(self.made_ready.len());
+        if from >= limit {
+            return (0, 0);
+        }
+        let end = from.saturating_add(len).min(limit);
+        let next = if end >= limit { 0 } else { end };
         let mut candidates: Vec<(u32, u64)> = Vec::new();
-        for (i, slot) in self.made_ready[..limit].iter().enumerate() {
+        for (i, slot) in self.made_ready[from..end].iter().enumerate() {
             let key = slot.load(std::sync::atomic::Ordering::Acquire);
             if key == 0 {
                 continue;
             }
             let generation = (key >> 32) as u32;
             if (generation >> super::KIND_SHIFT) == 0 {
-                candidates.push((i as u32, key));
+                candidates.push(((from + i) as u32, key));
             }
         }
         if candidates.is_empty() {
-            return 0;
+            return (0, next);
         }
         // Batch-check VIEWS under a single lock and drop it before taking any
         // `self.made` lock (preserves lock order `made -> VIEWS`).
@@ -1385,7 +1397,7 @@ impl HostHeap {
                 cleared += 1;
             }
         }
-        cleared
+        (cleared, next)
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.

@@ -71,6 +71,10 @@ pub(super) fn setting(key: &str) -> Option<(&'static str, &'static str)> {
             "超分模式",
             "DLSS/FSR 渲染比例：原生 1.0 (仅 Series X)、超高质量 0.77、质量 0.67、平衡 0.58、性能 0.5、超级性能 0.33。",
         ),
+        "fsr4_model" => (
+            "FSR 4 模型",
+            "FSR 使用的 FSR 4 网络：完整 (画质最佳) 或精简 (FSR 4.1.2 Lite，RX 6000 更轻)，来自 bin\\fsr-full 或 bin\\fsr-lite。",
+        ),
         "upscaler_sharpening" => (
             "超分锐化",
             "超分画面锐化强度 (关至 1.0)：DLSS 下使用 RCAS/CAS，FSR 下使用自带 RCAS。",

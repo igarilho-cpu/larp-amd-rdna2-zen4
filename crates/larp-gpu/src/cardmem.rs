@@ -505,6 +505,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     // leak's size: the textures made for placed views, the idle host lists,
     // and the process's own memory.
     let [placed, placed_hosted, placed_bytes] = crate::resource::placed_census();
+    let [heaps_released_async, heaps_released_inline, heaps_release_pending] = crate::heaps::release_counts();
     tracing::info!(
         placed_textures = placed,
         placed_hosted,
@@ -529,6 +530,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pool_budget_mb = mb(pool_budget),
         refused,
         level,
+        heaps_released_async,
+        heaps_released_inline,
+        heaps_release_pending_mb = mb(heaps_release_pending),
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },

@@ -44,6 +44,9 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// The FSR 4 network the AMD upscaler loads (`larp_gpu::ffx`
+    /// `ask_fsr4_model`): 0 full (`bin\\fsr-full`), 1 lite (`bin\\fsr-lite`).
+    Fsr4Model,
     /// Which sharpening filter runs on DLSS output (`larp_gpu::sharpen`):
     /// 0 AMD RCAS (default), 1 AMD CAS.
     Sharpener,
@@ -90,6 +93,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
+            Target::Fsr4Model => Some("full"),
             Target::RayReconstruction => Some("off"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
@@ -117,6 +121,7 @@ impl Target {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Fsr4Model
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::FrameGeneration
@@ -452,6 +457,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "fsr4_model",
+        page: Page::Picture,
+        label: "FSR 4 model",
+        about: "The FSR 4 network under FSR: full (best picture) or lite (FSR 4.1.2 Lite, lighter on RX 6000), from bin\\fsr-full or bin\\fsr-lite.",
+        target: Target::Fsr4Model,
+        choices: &[c("full", 0.0), c("lite", 1.0)],
+        when: When::Start("the FidelityFX runtime is loaded once, at start"),
+        env: Some("LARP_FSR4_MODEL"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -875,6 +890,19 @@ mod tests {
         assert!(!title_lists(3440, 1440));
         assert_eq!(ui_plane(3440, 1440), (5160, 2160));
         assert_eq!(output_choice("3440x1441"), None);
+    }
+
+    #[test]
+    fn fsr4_model_is_chosen_at_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "fsr4_model").expect("fsr4_model");
+        assert_eq!(s.target, Target::Fsr4Model);
+        assert_eq!(s.page, Page::Picture);
+        assert!(matches!(s.when, When::Start(_)));
+        assert_eq!(s.env, Some("LARP_FSR4_MODEL"));
+        assert_eq!(s.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["full", "lite"]);
+        assert_eq!(s.target.layer_default(), Some("full"));
+        assert!(!s.target.in_block());
+        assert!(lines(s.about, 74) <= 2, "{}", s.about);
     }
 
     #[test]

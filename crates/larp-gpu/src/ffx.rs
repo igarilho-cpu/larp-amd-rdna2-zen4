@@ -346,6 +346,140 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
+/// The FSR 4 network the upscaler runs, from `fsr4_model` (settings.ini) or
+/// `LARP_FSR4_MODEL`: the runtime of `bin\fsr-full` (the full network) or
+/// `bin\fsr-lite` (FSR 4.1.2 Lite), beside the stock `bin\fsr`
+/// (`scripts\setup-fsr4-models.ps1`). Read once, when [`prepare`] loads the
+/// runtime: a change takes effect at the next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fsr4Model {
+    Full,
+    Lite,
+}
+
+impl Fsr4Model {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Fsr4Model::Full => "full",
+            Fsr4Model::Lite => "lite",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "full" | "fsr4" | "fsr4-full" | "exact" => Some(Fsr4Model::Full),
+            "lite" | "fsr4-lite" | "4.1.2l" => Some(Fsr4Model::Lite),
+            _ => None,
+        }
+    }
+}
+
+/// 0: not asked (default), 1 full, 2 lite.
+static FSR4_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// What the settings ask for (`None`: the default, full). Before [`prepare`].
+pub fn ask_fsr4_model(model: Option<Fsr4Model>) {
+    let v = match model {
+        None => 0,
+        Some(Fsr4Model::Full) => 1,
+        Some(Fsr4Model::Lite) => 2,
+    };
+    FSR4_ASKED.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The model asked for: the settings', else the retired `LARP_FSR_MODEL`
+/// (with a warning), else full.
+fn requested_fsr4_model() -> Fsr4Model {
+    let legacy = std::env::var("LARP_FSR_MODEL").ok().filter(|v| !v.trim().is_empty());
+    match FSR4_ASKED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 | 2 => {
+            if let Some(v) = legacy {
+                tracing::warn!("FSR: LARP_FSR_MODEL={v} is retired and ignored; fsr4_model / LARP_FSR4_MODEL decide");
+            }
+            if FSR4_ASKED.load(std::sync::atomic::Ordering::Relaxed) == 2 { Fsr4Model::Lite } else { Fsr4Model::Full }
+        }
+        _ => match legacy {
+            Some(v) => match Fsr4Model::parse(&v) {
+                Some(m) => {
+                    tracing::warn!("FSR: LARP_FSR_MODEL is retired: use fsr4_model = {} in settings.ini or LARP_FSR4_MODEL", m.name());
+                    m
+                }
+                None => {
+                    tracing::warn!("FSR: LARP_FSR_MODEL={v} is retired and not a model (full, lite); full is used");
+                    Fsr4Model::Full
+                }
+            },
+            None => Fsr4Model::Full,
+        },
+    }
+}
+
+/// The three libraries a runtime folder needs.
+const RUNTIME_FILES: [&str; 3] = [
+    "amd_fidelityfx_loader_dx12.dll",
+    "amd_fidelityfx_upscaler_dx12.dll",
+    "amd_fidelityfx_framegeneration_dx12.dll",
+];
+
+/// The folder of `model` beside the stock runtime folder `base`
+/// (`...\bin\fsr` -> `...\bin\fsr-lite`), when it holds the three
+/// libraries; else why not.
+fn model_folder(base: &std::path::Path, model: Fsr4Model) -> Result<std::path::PathBuf, String> {
+    let name = format!("fsr-{}", model.name());
+    let dir = match base.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&name),
+        _ => std::path::PathBuf::from(&name),
+    };
+    if !dir.is_dir() {
+        return Err(format!("no folder {}", dir.display()));
+    }
+    let missing: Vec<&str> = RUNTIME_FILES.iter().copied().filter(|f| !dir.join(f).is_file()).collect();
+    if !missing.is_empty() {
+        return Err(format!("{} lacks {}", dir.display(), missing.join(", ")));
+    }
+    Ok(dir)
+}
+
+/// The model this run loaded, and the folder, once [`prepare`] ran.
+static FSR4_ACTIVE: OnceLock<(Fsr4Model, Option<Fsr4Model>, String)> = OnceLock::new();
+
+/// The FSR 4 model line of the menu: what was asked, what runs and from where.
+pub fn fsr4_model_status() -> String {
+    match FSR4_ACTIVE.get() {
+        Some((requested, Some(active), path)) => {
+            format!("requested {}, running {} ({path})", requested.name(), active.name())
+        }
+        Some((requested, None, path)) => {
+            format!("requested {}, running the stock runtime ({path}): run scripts\\setup-fsr4-models.ps1", requested.name())
+        }
+        None => "the FidelityFX runtime is not loaded (FSR not used this run)".to_owned(),
+    }
+}
+
+/// The folder to load: the asked model's when it is complete, else the stock
+/// `LARP_FSR_PATH` with a warning. Logs `fsr4_model requested= active= path=`.
+fn runtime_folder(stock: &str) -> String {
+    let requested = requested_fsr4_model();
+    let stock = stock.trim_end_matches(['\\', '/']).to_owned();
+    let (active, folder) = match model_folder(std::path::Path::new(&stock), requested) {
+        Ok(dir) => (Some(requested), dir.display().to_string()),
+        Err(why) => {
+            tracing::warn!(
+                "FSR: fsr4_model {} not provisioned ({why}); the stock runtime in {stock} is used",
+                requested.name()
+            );
+            (None, stock.clone())
+        }
+    };
+    println!(
+        "fsr4_model     requested={} active={} path={folder}",
+        requested.name(),
+        active.map_or("stock", Fsr4Model::name)
+    );
+    let _ = FSR4_ACTIVE.set((requested, active, folder.clone()));
+    folder
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
@@ -353,6 +487,7 @@ fn load() -> Result<String, String> {
         .ok()
         .filter(|p| !p.trim().is_empty())
         .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+    let folder = runtime_folder(&folder);
     let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
@@ -387,4 +522,40 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-ffx-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fsr")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_model_folder_is_used_only_when_complete() {
+        let bin = scratch("complete");
+        let base = bin.join("fsr");
+        assert!(model_folder(&base, Fsr4Model::Lite).unwrap_err().contains("no folder"));
+        let lite = bin.join("fsr-lite");
+        std::fs::create_dir_all(&lite).unwrap();
+        std::fs::write(lite.join(RUNTIME_FILES[0]), b"x").unwrap();
+        std::fs::write(lite.join(RUNTIME_FILES[1]), b"x").unwrap();
+        let err = model_folder(&base, Fsr4Model::Lite).unwrap_err();
+        assert!(err.contains("amd_fidelityfx_framegeneration_dx12.dll"), "{err}");
+        std::fs::write(lite.join(RUNTIME_FILES[2]), b"x").unwrap();
+        assert_eq!(model_folder(&base, Fsr4Model::Lite).unwrap(), lite);
+        assert!(model_folder(&base, Fsr4Model::Full).is_err());
+        let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn model_names_parse() {
+        assert_eq!(Fsr4Model::parse(" Lite "), Some(Fsr4Model::Lite));
+        assert_eq!(Fsr4Model::parse("full"), Some(Fsr4Model::Full));
+        assert_eq!(Fsr4Model::parse("fsr3"), None);
+    }
 }

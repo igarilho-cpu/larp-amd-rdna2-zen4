@@ -607,6 +607,28 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// The words `LARP_DSTORAGE_PRIORITY` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriorityWord {
+    Below,
+    Normal,
+    Lowest,
+}
+
+/// `LARP_DSTORAGE_PRIORITY`'s word: unset or empty is the default (below);
+/// `None` for a value that is not one.
+fn priority_word(raw: Option<&str>) -> Option<PriorityWord> {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Some(PriorityWord::Below);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "below" | "below_normal" | "below-normal" | "belownormal" | "-1" => Some(PriorityWord::Below),
+        "normal" | "0" => Some(PriorityWord::Normal),
+        "lowest" | "-2" => Some(PriorityWord::Lowest),
+        _ => None,
+    }
+}
+
 /// Parses `LARP_DSTORAGE_PRIORITY` into Windows thread priority for DirectStorage
 /// decompression workers (MiniXS v2.2.1): defaults to `THREAD_PRIORITY_BELOW_NORMAL`
 /// so streaming bursts never preempt title recording threads on 6C/12T CPUs.
@@ -617,10 +639,18 @@ fn worker_priority() -> i32 {
         use windows_sys::Win32::System::Threading::{
             THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
         };
-        let prio = match std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("0" | "normal") => THREAD_PRIORITY_NORMAL,
-            Some("lowest") => THREAD_PRIORITY_LOWEST,
-            _ => THREAD_PRIORITY_BELOW_NORMAL,
+        let raw = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
+        let prio = match priority_word(raw.as_deref()) {
+            Some(PriorityWord::Normal) => THREAD_PRIORITY_NORMAL,
+            Some(PriorityWord::Lowest) => THREAD_PRIORITY_LOWEST,
+            Some(PriorityWord::Below) => THREAD_PRIORITY_BELOW_NORMAL,
+            None => {
+                tracing::warn!(
+                    "dstorage: LARP_DSTORAGE_PRIORITY={} is not one of below, below_normal, normal, lowest; below-normal is used",
+                    raw.as_deref().unwrap_or_default()
+                );
+                THREAD_PRIORITY_BELOW_NORMAL
+            }
         };
         tracing::info!(priority = prio, "dstorage: worker thread priority (LARP_DSTORAGE_PRIORITY; default below-normal)");
         prio
@@ -1874,5 +1904,22 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::{PriorityWord, priority_word};
+
+    #[test]
+    fn dstorage_priority_words() {
+        assert_eq!(priority_word(None), Some(PriorityWord::Below));
+        assert_eq!(priority_word(Some(" ")), Some(PriorityWord::Below));
+        assert_eq!(priority_word(Some("below")), Some(PriorityWord::Below));
+        assert_eq!(priority_word(Some("Below_Normal")), Some(PriorityWord::Below));
+        assert_eq!(priority_word(Some("normal")), Some(PriorityWord::Normal));
+        assert_eq!(priority_word(Some("0")), Some(PriorityWord::Normal));
+        assert_eq!(priority_word(Some("lowest")), Some(PriorityWord::Lowest));
+        assert_eq!(priority_word(Some("match")), None);
     }
 }

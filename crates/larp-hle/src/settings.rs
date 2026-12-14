@@ -226,6 +226,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        // The FSR 4 network: full (0) or lite (1), by text or number.
+        Target::Fsr4Model => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "full" => Some(0.0),
+            "1" | "lite" => Some(1.0),
+            _ => None,
+        },
         // DLSS sharpening filter: rcas (0) or cas (1).
         Target::Sharpener => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "rcas" => Some(0.0),
@@ -300,6 +306,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        // Read once, when the FidelityFX runtime loads (after this, at start).
+        Target::Fsr4Model => larp_gpu::ffx::ask_fsr4_model(value.map(|v| {
+            if v >= 0.5 { larp_gpu::ffx::Fsr4Model::Lite } else { larp_gpu::ffx::Fsr4Model::Full }
+        })),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -336,6 +346,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
+        Target::Fsr4Model => larp_gpu::ffx::fsr4_model_status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -687,6 +698,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Fsr4Model
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::FrameGeneration
@@ -724,6 +736,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Fsr4Model
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::FrameGeneration

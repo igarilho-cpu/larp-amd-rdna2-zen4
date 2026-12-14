@@ -22,8 +22,8 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
-//! unmapped: a structure freed and another built in its place a frame later costs no queue
+//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] (or
+//! as `LARP_RT_DEFER_UNMAP` says: `ms:N`, or `never` until its buffer ends) is unmapped: a structure freed and another built in its place a frame later costs no queue
 //! operation.
 //!
 //! Acceleration structures (the ray-tracing specification, "Acceleration structure memory
@@ -76,8 +76,55 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
+/// How long a mapped chunk stands with no user before it is unmapped, in microseconds (the
+/// default of `LARP_RT_DEFER_UNMAP`).
 const IDLE_US: u64 = 2_000_000;
+/// The shortest and longest wait `LARP_RT_DEFER_UNMAP=ms:N` takes.
+const IDLE_MS_RANGE: std::ops::RangeInclusive<u64> = 100..=60_000;
+
+/// `LARP_RT_DEFER_UNMAP`: `legacy` (unset; [`IDLE_US`]), `ms:N` (N milliseconds, 100 to
+/// 60000) or `never` (an idle chunk stays mapped until its buffer ends: no remap when the
+/// next structure is built there, the memory held). `Err`: not one of them.
+fn parse_defer(raw: Option<&str>) -> Result<Option<u64>, ()> {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(Some(IDLE_US)) };
+    let v = raw.to_ascii_lowercase();
+    match v.as_str() {
+        "legacy" | "default" => Ok(Some(IDLE_US)),
+        "never" | "off" => Ok(None),
+        _ => {
+            let ms = v.strip_prefix("ms:").ok_or(())?.trim().parse::<u64>().map_err(|_| ())?;
+            Ok(Some(ms.clamp(*IDLE_MS_RANGE.start(), *IDLE_MS_RANGE.end()) * 1_000))
+        }
+    }
+}
+
+/// How long an idle mapped chunk waits before its unmap (`None`: never), from
+/// `LARP_RT_DEFER_UNMAP`, read once.
+fn idle_us() -> Option<u64> {
+    static IDLE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_DEFER_UNMAP").ok();
+        match parse_defer(raw.as_deref()) {
+            Ok(v) => {
+                if raw.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+                    tracing::info!(
+                        "LARP_RT_DEFER_UNMAP: idle ray-tracing chunks unmapped {}",
+                        v.map_or("never (until their buffer ends)".to_owned(), |us| format!("after {} ms", us / 1_000))
+                    );
+                }
+                v
+            }
+            Err(()) => {
+                tracing::warn!(
+                    "LARP_RT_DEFER_UNMAP={} is not legacy, ms:N or never; legacy ({} ms) is used",
+                    raw.as_deref().unwrap_or_default(),
+                    IDLE_US / 1_000
+                );
+                Some(IDLE_US)
+            }
+        }
+    })
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -414,9 +461,11 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
+            // `never`: it stays mapped, its buffer's end unmaps it.
+            let Some(wait) = idle_us() else { continue };
             idle.push_back((now, id, c));
             if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+                NEXT_IDLE_US.store(front_at.saturating_add(wait), Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -480,8 +529,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let wait = idle_us().unwrap_or(u64::MAX);
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at.saturating_add(wait) > now {
                 break;
             }
             idle.pop_front();
@@ -514,7 +564,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(wait)),
             Ordering::Release,
         );
     }
@@ -644,6 +694,19 @@ pub(crate) fn counts(class: Class) -> Counts {
 #[cfg(test)]
 mod tests {
     use super::{TileRun, coalesce_runs};
+
+    #[test]
+    fn rt_defer_unmap_values() {
+        assert_eq!(parse_defer(None), Ok(Some(IDLE_US)));
+        assert_eq!(parse_defer(Some(" ")), Ok(Some(IDLE_US)));
+        assert_eq!(parse_defer(Some("legacy")), Ok(Some(IDLE_US)));
+        assert_eq!(parse_defer(Some("NEVER")), Ok(None));
+        assert_eq!(parse_defer(Some("ms:500")), Ok(Some(500_000)));
+        assert_eq!(parse_defer(Some("ms:5")), Ok(Some(100_000)));
+        assert_eq!(parse_defer(Some("ms:999999")), Ok(Some(60_000_000)));
+        assert_eq!(parse_defer(Some("frames:4")), Err(()));
+        assert_eq!(parse_defer(Some("match")), Err(()));
+    }
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {

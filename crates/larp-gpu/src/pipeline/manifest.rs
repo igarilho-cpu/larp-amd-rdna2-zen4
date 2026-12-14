@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 82] = [
+const RUNTIME_ONLY: [&str; 95] = [
     "LARP_KEEP_SRV_LAYOUT",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
@@ -135,6 +135,21 @@ const RUNTIME_ONLY: [&str; 82] = [
     "LARP_SUBRENDER_LPT",
     "LARP_PHASE_LOG",
     "LARP_JOB_FUTEX",
+    // Silicon-Limit v5.4: runtime knobs (the FSR 4 model folder, barriers, FTZ/DAZ, output
+    // size, send preparation, lighting split diagnostics, pager parking, sampler LOD bias).
+    "LARP_FSR4_MODEL",
+    "LARP_FSR_MODEL",
+    "LARP_SCOPED_COPY_BARRIER",
+    "LARP_FTZ_DAZ",
+    "LARP_RESOLUTION",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_LIGHTING_PARITY",
+    "LARP_LIGHTING_PROF",
+    "LARP_LIGHTING_3WAY_SYNC",
+    "LARP_LIGHTING_BOOST",
+    "LARP_REFUSAL_PARK",
+    "LARP_MIP_BIAS",
+    "LARP_THIN_THREADS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -694,6 +709,29 @@ mod tests {
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn runtime_only_lists_v54_knobs() {
+        for knob in [
+            "LARP_FSR4_MODEL",
+            "LARP_FSR_MODEL",
+            "LARP_RT_DEFER_UNMAP",
+            "LARP_SWEEP_STALE_KEPT",
+            "LARP_DSTORAGE_PRIORITY",
+            "LARP_MIP_BIAS",
+            "LARP_SCOPED_COPY_BARRIER",
+            "LARP_FTZ_DAZ",
+            "LARP_RESOLUTION",
+            "LARP_REFUSAL_PARK",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&knob), "{knob}");
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+        let mut sorted = RUNTIME_ONLY.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), RUNTIME_ONLY.len(), "a knob is listed twice");
     }
 
     #[test]

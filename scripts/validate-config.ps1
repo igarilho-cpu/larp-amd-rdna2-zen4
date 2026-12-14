@@ -15,7 +15,7 @@ Env keys are looked up in crates/, apps/ (Rust) and in the launchers (launch.ps1
 .EXAMPLE
 powershell -NoProfile -File scripts\validate-config.ps1 -Install ..\..\jogar\Larp
 .EXAMPLE
-powershell -NoProfile -File scripts\validate-config.ps1 -Env dist\profiles\zen3-rx6600m-norebar\user.env -Ini dist\profiles\zen3-rx6600m-norebar\settings.ini
+powershell -NoProfile -File scripts\validate-config.ps1 -Env packaging\profiles\zen3-rx6600m-norebar\user.env -Ini packaging\profiles\zen3-rx6600m-norebar\settings.ini
 #>
 [CmdletBinding()]
 param(
@@ -44,7 +44,7 @@ $prefixes = New-Object 'System.Collections.Generic.List[string]'
 $nameRx = [regex]'\b(LARP_[A-Z0-9_]+|VKD3D_[A-Z0-9_]+|USER_[A-Z0-9_]+)\b'
 $prefixRx = [regex]'"((?:LARP|VKD3D)_[A-Z0-9_]*_)"'
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $Repo 'crates'), (Join-Path $Repo 'apps') -Recurse -Filter '*.rs' -File)
-$sources += @(Get-ChildItem -LiteralPath (Join-Path $Repo 'dist') -Recurse -Include '*.ps1', '*.cmd' -File -ErrorAction SilentlyContinue)
+$sources += @(Get-ChildItem -LiteralPath (Join-Path $Repo 'packaging') -Recurse -Include '*.ps1', '*.cmd' -File -ErrorAction SilentlyContinue)
 if ($Install) { $sources += @(Get-ChildItem -LiteralPath (Join-Path $Install 'bin\launch.ps1'), (Join-Path $Install 'user.ps1') -File -ErrorAction SilentlyContinue) }
 foreach ($f in $sources) {
     $text = [IO.File]::ReadAllText($f.FullName)

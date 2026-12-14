@@ -357,6 +357,52 @@ pub(crate) fn purge_ended_views() -> usize {
     cleared
 }
 
+/// Title slots each shader-visible heap's sweep looks at per call of [`sweep_stale_kept`].
+const SWEEP_WINDOW: usize = 32 * 1024;
+
+/// `LARP_SWEEP_STALE_KEPT=1` (opt-in): once a second, clears up to [`SWEEP_WINDOW`] title
+/// slots of each shader-visible heap whose view has ended ([`ended_views`]), so a resource
+/// the title let go is not kept alive (and its heap in the card's memory) by a slot the title
+/// never writes again. Batched as [`purge_ended_views`] (one `VIEWS` lock per window, lock
+/// order `made -> VIEWS`), a cursor per heap walking it window by window.
+pub(crate) fn sweep_stale_kept() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        let on = std::env::var("LARP_SWEEP_STALE_KEPT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("LARP_SWEEP_STALE_KEPT: ended title view slots swept, {SWEEP_WINDOW} per heap a second");
+        }
+        on
+    }) {
+        return;
+    }
+    static CURSORS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    static CLEARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cursors = CURSORS.lock().unwrap_or_else(|e| e.into_inner());
+    cursors.retain(|&(h, _)| heaps.iter().any(|&(_, _, live)| live == h));
+    let mut cleared = 0usize;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS.read()` is held.
+        let Some(Some(host)) = (unsafe { &*(h as *const Heap) }).host.get() else { continue };
+        let at = match cursors.iter().position(|&(k, _)| k == h) {
+            Some(i) => i,
+            None => {
+                cursors.push((h, 0));
+                cursors.len() - 1
+            }
+        };
+        let (n, next) = host.purge_ended_title_slots_in(cursors[at].1, SWEEP_WINDOW);
+        cursors[at].1 = next;
+        cleared += n;
+    }
+    if cleared > 0 {
+        let total = CLEARED.fetch_add(cleared as u64, std::sync::atomic::Ordering::Relaxed) + cleared as u64;
+        tracing::debug!(cleared, total, "LARP_SWEEP_STALE_KEPT: ended title view slots cleared");
+    }
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;

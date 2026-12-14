@@ -8,7 +8,9 @@
 //!   (else nothing). At 720 to 1080, 1440, 2160: -1.585, -2.0, -2.585.
 //! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers;
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
-//! - a number (`-1.5`, `0.5`): that offset.
+//! - a number (`-1.5`, `0.5`): that offset, only while an upscaler is active
+//!   (Silicon-Limit v5.4: at native resolution a negative bias only adds
+//!   shimmer, so there the title's own bias is kept).
 //!
 //! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
 //! on top of any in-game `manual_mip_bias` or title upscaler bias already
@@ -18,11 +20,12 @@
 //! `min_lod >= max_lod`), and point samplers (point minification and
 //! magnification, not anisotropic).
 //!
-//! Timing: `auto` and `auto-soft` read the active render/display ratio at the
-//! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
-//! populate the ratio). Samplers created before the first upscaler reset or
-//! dispatch receive offset `0.0` until recreated; static samplers in root
-//! signatures are not touched. One INFO line logs the mode; once, after 30 s
+//! Timing: every mode reads the render/display ratio at the moment
+//! `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
+//! measure it); before the first frame reset, the selected upscaler's asked
+//! scale stands in (`dlss::selected_ratio`), so the samplers made at start get
+//! the bias of the upscaler that will run. Static samplers in root signatures
+//! are not touched. One INFO line logs the mode; once, after 30 s
 //! or 256 samplers, a second logs the histogram of incoming title biases and
 //! changed/kept counts, after which the enabled path is lock-free.
 
@@ -83,11 +86,18 @@ fn mode() -> Mode {
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
     RENDER_RATIO.store(bits, Relaxed);
+    MEASURED.store(true, Relaxed);
 }
+
+/// Set once [`set_scale`] has been told anything (a frame reset or dispatch).
+static MEASURED: AtomicBool = AtomicBool::new(false);
 
 fn render_ratio() -> Option<f32> {
     let bits = RENDER_RATIO.load(Relaxed);
-    (bits != 0).then(|| f32::from_bits(bits))
+    if bits != 0 {
+        return Some(f32::from_bits(bits));
+    }
+    if MEASURED.load(Relaxed) { None } else { crate::dlss::selected_ratio() }
 }
 
 fn describe(mode: Mode) -> String {
@@ -95,7 +105,7 @@ fn describe(mode: Mode) -> String {
         Mode::Off => "off, the title's own bias".into(),
         Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0".into(),
         Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0".into(),
-        Mode::Offset(v) => format!("offset {v:+.3}"),
+        Mode::Offset(v) => format!("offset {v:+.3} with upscaler on, else 0"),
     }
 }
 
@@ -107,7 +117,7 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
         Mode::Off => 0.0,
         Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
         Mode::AutoSoft => log(ratio).unwrap_or(0.0),
-        Mode::Offset(v) => v,
+        Mode::Offset(v) => log(ratio).map_or(0.0, |_| v),
     };
     if v.is_finite() {
         v.clamp(-MAX_OFFSET, MAX_OFFSET)
@@ -293,8 +303,12 @@ mod tests {
             assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");
             assert_eq!(offset(Mode::AutoSoft, ratio), 0.0, "{ratio:?}");
         }
-        assert_eq!(offset(Mode::Offset(0.5), None), 0.5);
-        assert_eq!(offset(Mode::Offset(f32::NAN), None), 0.0);
+        // A fixed offset, only under an upscaler: native keeps the title's bias.
+        assert_eq!(offset(Mode::Offset(0.5), None), 0.0);
+        assert_eq!(offset(Mode::Offset(-0.85), Some(f32::NAN)), 0.0);
+        assert_eq!(offset(Mode::Offset(0.5), r(720.0, 1440.0)), 0.5);
+        assert_eq!(offset(Mode::Offset(-0.85), r(1280.0, 3840.0)), -0.85);
+        assert_eq!(offset(Mode::Offset(f32::NAN), r(720.0, 1440.0)), 0.0);
         assert_eq!(offset(Mode::Off, r(720.0, 1080.0)), 0.0);
     }
 
