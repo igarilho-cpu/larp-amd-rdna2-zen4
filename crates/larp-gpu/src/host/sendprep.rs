@@ -25,19 +25,44 @@ const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=12T CPUs to avoid over-splitting into 6-8 submits/frame
-/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Respect a fixed user override. On 12-thread systems adjust only the cost
+/// threshold, never the ordering rules or the number of groups.
+static WEIGHT: AtomicU64 = AtomicU64::new(256);
+
+fn adaptive() -> bool {
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    *AUTO.get_or_init(|| crate::host::effective_frame_threads() == 12
+        && std::env::var_os("LARP_SEND_AS_PREPARED_MIN_WEIGHT").is_none())
+}
+
 fn min_weight() -> u64 {
+    if adaptive() {
+        return WEIGHT.load(Relaxed);
+    }
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
         std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| {
-                let logical = crate::host::effective_frame_threads();
-                if logical <= 12 { 512 } else { 256 }
-            })
+            .unwrap_or_else(|| if crate::host::effective_frame_threads() <= 12 { 512 } else { 256 })
     })
+}
+
+// Advance is queue overlap, not a measured reduction in frame time.
+// Skip tuning in low-activity windows and back off if work piles up.
+fn tune(weight: u64, d: &[u64; N], frames: u64) -> u64 {
+    if frames < 45 || d[CALLS] < frames * 3 {
+        return weight;
+    }
+    if d[LATER_BLOCKED] > frames / 10 || d[SPLIT] > frames * 2
+        || d[PLAN_US] > frames * 350 || (d[SPLIT] > frames / 4
+            && d[ADVANCE_US] < d[PLAN_US].saturating_mul(2)) {
+        return (weight + 64).min(512);
+    }
+    if d[SPLIT] < frames / 2 && d[PLAN_US] < frames * 120 {
+        return weight.saturating_sub(64).max(128);
+    }
+    weight
 }
 
 /// Boundaries looked at and found not closed, at most, in one call.
@@ -121,7 +146,8 @@ const LATER_BLOCKED: usize = 17;
 const UNMATCHED: usize = 18;
 const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
-const N: usize = 21;
+const CUT_READBACK: usize = 21;
+const N: usize = 22;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -341,19 +367,22 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
-        // Keep setup syncs in the first group because they order the whole
-        // submission behind earlier work on the other queue.
+    let mut counts = Vec::with_capacity(n);
+    let mut sums = Vec::with_capacity(n);
+    let mut hosts = Vec::new();
+    for &list in lists {
+        hosts.clear();
+        hosts.extend(crate::list::host_lists_of(list));
+        counts.push(hosts.len());
+        let mut summary = summary(&hosts, Some((&written, &by_copy)));
+        // Setup syncs order the whole submission behind the other queue.
         summary.run |= crate::list::has_setup_sync(list);
-        summary
-    }).collect();
+        sums.push(summary);
+    }
     let bounds = cut_bounds_with(&sums, parts(), threshold);
     Plan { bounds, hosts: counts, summaries: sums }
 }
@@ -462,9 +491,17 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan_with(lists, threshold);
-    add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
-    if groups == 1 {
+    // Only probe actual split candidates, under the same submission lock
+    // and before detaching anything. Keep the readback and all title
+    // signals behind one fence. Unrelated batches retain their overlap.
+    let readback = groups > 1
+        && crate::copyback::buffers::will_copy(lists.iter().flat_map(|&list| crate::list::host_lists_of(list)));
+    add(PLAN_US, planning.elapsed().as_micros() as u64);
+    if readback {
+        add(CUT_READBACK, 1);
+    }
+    if groups == 1 || readback {
         return false;
     }
     let _clear = Clear;
@@ -671,6 +708,14 @@ fn line_due() {
         *shown = (total, frame, now.max(1));
         (d, frame.saturating_sub(since).max(1) as f64, secs)
     };
+    if adaptive() && mode() == LIVE && secs >= 4.0 {
+        let old = WEIGHT.load(Relaxed);
+        let next = tune(old, &d, frames as u64);
+        if old != next {
+            WEIGHT.store(next, Relaxed);
+            tracing::info!(old, next, "send as prepared: adjusting minimum weight");
+        }
+    }
     say(&d, frames, &format!("last {secs:.0} s"));
 }
 
@@ -683,7 +728,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
          groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
-         read_fill={} read_host={} read_copy={} targets_missed={}; must be zero: order_violations={} \
+         read_fill={} read_host={} read_copy={} targets_missed={} readback={}; must be zero: order_violations={} \
          sent_with_unsent_dependency={}",
         name(mode()),
         d[CALLS],
@@ -709,6 +754,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[CUT_READ_HOST],
         d[CUT_READ_COPY],
         d[MISSED],
+        d[CUT_READBACK],
         d[ORDER_BAD],
         d[DEP_UNSENT],
     );
@@ -717,6 +763,23 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_cost_stays_bounded_and_ignores_loading() {
+        let mut d = [0; N];
+        d[CALLS] = 100;
+        assert_eq!(tune(256, &d, 100), 256);
+        d[CALLS] = 700;
+        assert_eq!(tune(256, &d, 100), 192);
+        assert_eq!(tune(128, &d, 100), 128);
+        d[SPLIT] = 100;
+        d[PLAN_US] = 10000;
+        d[ADVANCE_US] = 90000;
+        assert_eq!(tune(192, &d, 100), 192);
+        d[LATER_BLOCKED] = 25;
+        assert_eq!(tune(192, &d, 100), 256);
+        assert_eq!(tune(512, &d, 100), 512);
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {

@@ -373,7 +373,48 @@ static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+static PRESSURE: Mutex<(Pressure, u64, DetailGuard)> = Mutex::new((Pressure::NEW, 0, DetailGuard { floor: 0, calm: 0 }));
+
+// A full-detail request on a tight card can exhaust the local budget
+// even without a single pager refusal. Protect the nearest band until
+// the last 160 MiB, then wait for a sustained recovery before restoring it.
+#[derive(Default)]
+struct DetailGuard {
+    floor: u32,
+    calm: u32,
+}
+
+impl DetailGuard {
+    fn step(&mut self, f: Figures, pool_milli: u64) -> u32 {
+        if f.budget == 0 || f.budget >= SHARE_UNDER {
+            *self = Self::default();
+            return 0;
+        }
+        let room = f.budget.saturating_sub(f.used) >> 20;
+        let need = if room < 160 || pool_milli >= 985 {
+            3
+        } else if room < 384 || pool_milli >= 945 {
+            2
+        } else if room < 640 || pool_milli >= 900 {
+            1
+        } else {
+            0
+        };
+        if need >= self.floor {
+            self.floor = need;
+            self.calm = 0;
+        } else if room >= [0, 768, 512, 288][self.floor as usize] && pool_milli < 890 {
+            self.calm += 1;
+            if self.calm >= 120 {
+                self.calm = 0;
+                self.floor -= 1;
+            }
+        } else {
+            self.calm = 0;
+        }
+        self.floor
+    }
+}
 
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
@@ -386,15 +427,22 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
-    let (p, seen) = &mut *g;
+    let (p, seen, guard) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let current = figures();
+    let card_over = current.is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
-    if frame % SUMMARY_FRAMES == 0 {
-        summary(p.level, used, budget, refused);
+    if let Some(f) = current {
+        guard.step(f, pool_milli);
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    let floor = guard.floor;
+    let _ = p.step(Sample { refused, pool_milli, card_over });
+    let level = p.level.max(floor);
+    if frame % SUMMARY_FRAMES == 0 {
+        summary(level, used, budget, refused);
+    }
+    if PRESSURE_LEVEL.load(Relaxed) != u64::from(level) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -701,6 +749,21 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn detail_guard_preserves_near_and_recovers_gradually() {
+        let mut g = DetailGuard::default();
+        let card = |room: u64| Figures { budget: 7 * GIB, system: 7 * GIB, used: 7 * GIB - (room << 20) };
+        assert_eq!(g.step(card(800), 700), 0);
+        assert_eq!(adaptive_drop(g.step(card(300), 700), 3), 0);
+        assert_eq!(adaptive_drop(g.step(card(120), 700), 3), 1);
+        for _ in 0..119 {
+            assert_eq!(g.step(card(900), 700), 3);
+        }
+        assert_eq!(g.step(card(900), 700), 2);
+        assert_eq!(g.step(card(900), 990), 3);
+        assert_eq!(g.step(Figures { budget: 12 * GIB, ..card(200) }, 990), 0);
+    }
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
 

@@ -83,10 +83,14 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
-    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
-    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2,
+    D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE,
+    D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Device1,
+    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_420_OPAQUE, DXGI_FORMAT_NV11, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_P016,
 };
 use windows::core::Interface;
 
@@ -611,13 +615,22 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
     let (offsets, placed) = if tiled {
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
-        // and stencil, which the host refuses in tiles; a 3D texture under
-        // the third tier) is placed whole in the same heap
-        // (larpcity/larp#5693).
+        // and stencil, 1D, MSAA, planar YUV, or a 3D texture under the third
+        // tier) is placed whole in the same heap (larpcity/larp#5693).
         let whole: Vec<bool> = ones
             .iter()
             .map(|o| {
                 (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
+                    || o.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D
+                    || o.desc.SampleDesc.Count > 1
+                    || matches!(
+                        o.desc.Format,
+                        DXGI_FORMAT_NV12
+                            | DXGI_FORMAT_P010
+                            | DXGI_FORMAT_P016
+                            | DXGI_FORMAT_420_OPAQUE
+                            | DXGI_FORMAT_NV11
+                    )
                     || (o.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0)
             })
             .collect();
@@ -791,6 +804,7 @@ fn tile_layout(
     }
     let mut index: HashMap<[usize; 2], u32> = HashMap::new();
     let mut on: Vec<Vec<usize>> = Vec::new();
+    let mut tile_page: Vec<Option<[usize; 2]>> = Vec::new();
     let fits = |there: &[usize], i: usize| there.iter().all(|&j| j == i || shares[i][j]);
     // The whole members first, largest first, each at the lowest offset on
     // its alignment where every tile takes it; a page of its not given a
@@ -819,6 +833,7 @@ fn tile_layout(
         }
         if on.len() < at + count {
             on.resize(at + count, Vec::new());
+            tile_page.resize(at + count, None);
         }
         for k in 0..count {
             on[at + k].push(i);
@@ -826,6 +841,7 @@ fn tile_layout(
                 && !index.contains_key(&page)
             {
                 index.insert(page, (at + k) as u32);
+                tile_page[at + k] = Some(page);
                 on[at + k].extend(over.get(&page).unwrap_or(&empty));
             }
         }
@@ -841,12 +857,16 @@ fn tile_layout(
         let members = &over[&page];
         // (Never a tile a member over it is on already: two of its own
         // tiles would be one.)
-        let at = (0..whole_tiles).find(|&t| members.iter().all(|&m| !on[t].contains(&m) && fits(&on[t], m)));
+        let at = (0..whole_tiles).find(|&t| {
+            tile_page[t].is_none() && members.iter().all(|&m| !on[t].contains(&m) && fits(&on[t], m))
+        });
         let at = at.unwrap_or_else(|| {
             on.push(Vec::new());
+            tile_page.push(None);
             on.len() - 1
         });
         index.insert(page, at as u32);
+        tile_page[at] = Some(page);
         on[at].extend(members);
     }
     // The tiles of members in tiles over their pages.
@@ -861,8 +881,14 @@ fn tile_layout(
         while map.len() < tiles_of(i) {
             if t == on.len() {
                 on.push(Vec::new());
+                tile_page.push(None);
             }
-            if !on[t].contains(&i) && takes(&on, t, i) {
+            // Never place an overflow tile onto a tile representing a console
+            // page that member `i` does not share: otherwise partial-overlap
+            // partners (e.g. menu/map vs RTGI/exposure targets) clobber each
+            // other's retained bytes.
+            let page_ok = tile_page[t].is_none_or(|p| pages_of[i].contains(&p));
+            if page_ok && !on[t].contains(&i) && takes(&on, t, i) {
                 on[t].push(i);
                 map.push(t as u32);
             }
@@ -1158,13 +1184,14 @@ mod tiled_layout_tests {
         shares[0][1] = true;
         shares[1][0] = true;
         let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
-        // The whole one on its own pages; 1 over its page, then on 0's
-        // second tile (they share), then a new tile (not 2's).
+        // The whole one on its own pages (tiles 0, 1); 1 over its shared page 0,
+        // then two fresh tiles (3, 4) — never clobbering 0's non-shared page 2
+        // at tile 1 or 2's page 3 at tile 2.
         assert_eq!(offsets[0], 0);
         assert!(maps[0].is_none());
-        assert_eq!(maps[1].as_deref(), Some(&[0, 1, 3][..]));
+        assert_eq!(maps[1].as_deref(), Some(&[0, 3, 4][..]));
         assert_eq!(maps[2].as_deref(), Some(&[2][..]));
-        assert_eq!(top, 4);
+        assert_eq!(top, 5);
         // Sound: no tile holds two members that do not share.
         let mut on = vec![Vec::new(); top as usize];
         for t in 0..2 {
@@ -1257,5 +1284,25 @@ mod tiled_layout_tests {
         assert_eq!(reserved_desc(&texture).Alignment, 0);
         let buffer = buffer_desc(1 << 16);
         assert_eq!(reserved_desc(&buffer).Layout, buffer.Layout);
+    }
+
+    #[test]
+    fn overflow_tiles_never_reuse_partner_non_shared_page() {
+        const T: u64 = PAGE as u64;
+        let page = |n: usize| [1, n];
+        // Member 0 has 2 tiles over pages [1, 2].
+        // Member 1 has 2 tiles but only 1 console page [1] (so 1 overflow tile).
+        // They share page 1, so shares[0][1] == true, but member 1's overflow
+        // tile must NOT land on member 0's non-shared page 2.
+        let sizes = [(2 * T, T), (2 * T, T)];
+        let whole = [false, false];
+        let pages_of = vec![vec![page(1), page(2)], vec![page(1)]];
+        let shares = vec![vec![false, true], vec![true, false]];
+        let (_offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        let a = maps[0].as_ref().unwrap();
+        let b = maps[1].as_ref().unwrap();
+        assert_eq!(a[0], b[0], "shared page 1 maps to the same tile");
+        assert_ne!(a[1], b[1], "overflow tile must not clobber partner's non-shared page 2");
+        assert_eq!(top, 3);
     }
 }

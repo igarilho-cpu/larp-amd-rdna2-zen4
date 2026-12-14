@@ -40,8 +40,33 @@ const HEAP: u64 = 16 << 20;
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
-/// What the heaps kept may hold past twice the copies alive.
+/// Default slack past the live multiplier on roomy cards (>10 GiB).
 const SLACK: u64 = 64 << 20;
+/// Default slack on tight-budget cards (<=10 GiB, e.g. 8 GB RDNA 2).
+const TIGHT_SLACK: u64 = 32 << 20;
+
+/// Slack (in bytes) past the live-copy multiplier (`LARP_COPY_SLAB_SLACK_MB`,
+/// clamped `16..=128`, default `32` on tight-budget cards and `64` otherwise).
+fn slab_slack() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let tight = crate::cardmem::tight_budget();
+        let default_mb = if tight { TIGHT_SLACK >> 20 } else { SLACK >> 20 };
+        let mb = std::env::var("LARP_COPY_SLAB_SLACK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|m| m.clamp(16, 128))
+            .unwrap_or(default_mb);
+        if mb != (SLACK >> 20) {
+            tracing::info!(
+                mb,
+                tight_budget = tight,
+                "owned-copy slab: heap slack set to {mb} MiB (LARP_COPY_SLAB_SLACK_MB)"
+            );
+        }
+        mb << 20
+    })
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -92,12 +117,20 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
+/// On tight-budget cards (<10 GiB VRAM), uses a 1.5x live multiplier + `slack`
+/// instead of 2x + 64 MiB to curb fragmented `Pool::Copies` VRAM bloat.
+fn may_grow_with(live: u64, kept: u64, size: u64, tight: bool, slack: u64) -> bool {
+    let total = live.saturating_add(size);
+    let scaled = if tight {
+        total.saturating_add(total / 2)
+    } else {
+        total.saturating_mul(2)
+    };
+    kept.saturating_add(HEAP) <= scaled.saturating_add(slack)
+}
+
 fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+    may_grow_with(live, kept, size, crate::cardmem::tight_budget(), slab_slack())
 }
 
 /// The heap placed in now, and its next free offset.
@@ -354,5 +387,43 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn place_with_gone_returns_replaced_heap_on_rollover_and_failure() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let p1 = slabs.place_with_gone(LARGEST, || Some(10));
+        assert!(p1.gone.is_none());
+        let (_h1, _at1, placed1) = p1.placed.unwrap();
+
+        // Fill the rest of heap 10 until rollover replaces it.
+        let mut live = vec![placed1];
+        let mut rolled = None;
+        for _ in 0..32 {
+            let next = slabs.place_with_gone(LARGEST, || Some(20));
+            if next.gone.is_some() {
+                rolled = Some(next);
+                break;
+            }
+            live.push(next.placed.unwrap().2);
+        }
+        let rolled = rolled.expect("heap 10 should roll over");
+        assert_eq!(rolled.gone, Some(10));
+        assert_eq!(rolled.placed.as_ref().unwrap().0, 20);
+        drop(rolled);
+
+        // Even when `make` fails after taking `now`, the replaced heap is returned in `gone`.
+        let mut slabs2 = Slabs::<u32> { counts: counts(), now: None };
+        let mut hold = Vec::new();
+        for _ in 0..16 {
+            let p = slabs2.place_with_gone(LARGEST, || Some(99));
+            if let Some((_, _, g)) = p.placed {
+                hold.push(g);
+            }
+        }
+        let failed = slabs2.place_with_gone(LARGEST, || None);
+        assert!(failed.placed.is_none());
+        assert_eq!(failed.gone, Some(99));
     }
 }

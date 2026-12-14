@@ -8,32 +8,42 @@ const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
-/// Seconds between looks and whether views are taken out; `None` off.
-fn switch() -> Option<(u64, bool)> {
-    let v = std::env::var("LARP_DRIVER_CACHE_TRIM").unwrap_or_else(|_| "1".to_owned());
-    match v.trim() {
-        "report" => Some((60, false)),
-        "1" => Some((60, true)),
-        s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),
+/// Seconds between looks, whether views are taken out, and whether AMD
+/// DxCache/DxcCache views are targeted; `None` off.
+fn switch() -> Option<(u64, bool, bool)> {
+    let amd = larp_shader::emit::host_is_amd();
+    let v = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
+    match v.as_deref().map(str::trim) {
+        None => (!amd).then_some((60, true, false)),
+        Some("0" | "off" | "false" | "") => None,
+        Some("report") => Some((60, false, amd)),
+        Some("radeon") => Some((60, true, true)),
+        Some("1") => (!amd).then_some((60, true, false)),
+        Some(s) => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true, amd)),
     }
 }
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
-/// system gives it (`\Device\HarddiskVolumeN\...\NVIDIA\DXCache\x.nvph`).
-fn is_driver_cache(path: &str) -> bool {
-    path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
+/// system gives it.
+fn is_driver_cache(path: &str, radeon: bool) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if radeon {
+        lower.contains("\\amd\\dxcache\\") || lower.contains("\\amd\\dxccache\\")
+    } else {
+        lower.contains("\\nvidia\\dxcache\\")
+    }
 }
 
 /// Called from periodic host maintenance. Scans and trims on its own worker.
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        let Some((every, trim)) = switch() else {
+        let Some((every, trim, radeon)) = switch() else {
             return;
         };
         if let Err(error) = std::thread::Builder::new()
             .name("larp-driver-cache".into())
-            .spawn(move || run(every, trim))
+            .spawn(move || run(every, trim, radeon))
         {
             tracing::warn!(%error, "could not start the driver cache trimmer");
         }
@@ -47,7 +57,7 @@ struct CacheView {
     path: String,
 }
 
-fn run(every: u64, trim: bool) {
+fn run(every: u64, trim: bool, radeon: bool) {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
     };
@@ -61,7 +71,7 @@ fn run(every: u64, trim: bool) {
     for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));
         let t0 = Instant::now();
-        let views = find();
+        let views = find(radeon);
         done.retain(|view| views.contains(view));
         let mapped: u64 = views.iter().map(|v| v.len as u64).sum();
         let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
@@ -185,7 +195,7 @@ fn skip_allocation(alloc_base: usize, from: usize) -> usize {
 }
 
 /// The views of the driver's shader cache in the process.
-fn find() -> Vec<CacheView> {
+fn find(radeon: bool) -> Vec<CacheView> {
     use windows_sys::Win32::System::Memory::MEM_MAPPED;
     const MIN_CACHE_REGION: usize = 4 << 20;
     let mut views = Vec::new();
@@ -203,7 +213,7 @@ fn find() -> Vec<CacheView> {
             if alloc == base {
                 let len = view_len(base);
                 if len >= MIN_CACHE_REGION
-                    && let Some(path) = mapped_path(base).filter(|p| is_driver_cache(p))
+                    && let Some(path) = mapped_path(base).filter(|p| is_driver_cache(p, radeon))
                 {
                     views.push(CacheView { base, len, path });
                 }
@@ -321,13 +331,28 @@ mod tests {
     #[test]
     fn names_the_driver_cache() {
         assert!(is_driver_cache(
-            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\408da91c99a368bd.nvph"
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\408da91c99a368bd.nvph",
+            false,
         ));
         assert!(is_driver_cache(
-            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DxCache\0002a91c.nvph"
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DxCache\0002a91c.nvph",
+            false,
         ));
         assert!(!is_driver_cache(
-            r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm",
+            false,
+        ));
+        assert!(is_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\AMD\DxCache\408da91c.parc",
+            true,
+        ));
+        assert!(is_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\AMD\DxcCache\408da91c.parc",
+            true,
+        ));
+        assert!(!is_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\408da91c.nvph",
+            true,
         ));
     }
 }

@@ -301,8 +301,14 @@ fn side_with(
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !keep_srv => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+        LAYOUT_SHADER_RESOURCE if !keep_srv => {
+            if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
+                (LAYOUT_GENERIC_READ, access | ACCESS_COPY_SOURCE, with_copy(sync))
+            } else {
+                (LAYOUT_GENERIC_READ, access, sync)
+            }
+        }
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
@@ -563,10 +569,7 @@ pub(crate) fn read_first_in_list(
     if !keep_srv_layout() || texture.rest().is_some() {
         return Some(None);
     }
-    let layouts = list.layouts_for_read_copy(texture)?;
-    let layout = layouts
-        .into_iter()
-        .find_map(|(sub, layout)| (sub == WHOLE || sub == [0, 0, 0, 0, 0, 0]).then_some(layout))?;
+    let layout = list.layout_for_first_subresource(texture)?;
     if holds(layout, ACCESS_COPY_SOURCE) {
         return Some(None);
     }
@@ -2553,8 +2556,12 @@ mod tests {
             assert_eq!(sync, SYNC_ALL);
         }
         assert_eq!(
-            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false, false),
             (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false, true),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE)
         );
         assert_eq!(side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false), (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
     }
@@ -2574,11 +2581,11 @@ mod tests {
         );
         assert_eq!(
             side_with(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
-            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
         );
         assert_eq!(
             side_with(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
-            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
         );
         // Default layout_holds for layout 21 (DIRECT_QUEUE_SHADER_RESOURCE) never includes COPY_SOURCE.
         #[cfg(feature = "diagnostics")]
