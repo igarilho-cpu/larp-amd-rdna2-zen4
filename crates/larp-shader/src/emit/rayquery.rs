@@ -57,16 +57,6 @@ struct Ray {
     ray: [V; 8],
 }
 
-/// Validate, trace and sample the same interval in both traversal paths.
-/// Ordered <= maps -0 to +0 and leaves NaNs for ray_valid to reject.
-pub(super) fn clamp_tmin(s: &mut super::Shader, c: usize, bits: V) -> V {
-    let t = s.m.cast(c, Cast::Bitcast, bits, s.t.f32);
-    let zero = s.m.f32(0);
-    let non_positive = s.m.cmp(c, pred::OLE, t, zero);
-    let zero_bits = s.m.i32(0);
-    s.m.select(c, non_positive, zero_bits, bits)
-}
-
 /// The query of a site with a candidate body, from its trace at E to its committed hit at
 /// X' ([`Kind::Trace`]).
 pub(super) struct OpenQuery {
@@ -75,6 +65,16 @@ pub(super) struct OpenQuery {
     traced: V,
     /// The ray as traced, as dwords: origin, direction, t min, t max.
     ray: [V; 8],
+}
+
+/// Validate, trace and sample the same interval in both traversal paths.
+/// Ordered <= maps -0 to +0 and leaves NaNs for ray_valid to reject.
+pub(super) fn clamp_tmin(s: &mut super::Shader, c: usize, bits: V) -> V {
+    let t = s.m.cast(c, Cast::Bitcast, bits, s.t.f32);
+    let zero = s.m.f32(0);
+    let non_positive = s.m.cmp(c, pred::OLE, t, zero);
+    let zero_bits = s.m.i32(0);
+    s.m.select(c, non_positive, zero_bits, bits)
 }
 
 impl<'a> Lower<'a> {

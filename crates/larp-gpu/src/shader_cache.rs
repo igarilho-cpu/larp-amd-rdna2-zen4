@@ -698,6 +698,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        // vodka 0.7.3 translator fields: promoted root bindings and packed shifts stay off in
+        // v5.4 (`LARP_PROMOTE_BINDINGS` unset), so a cached shader has none.
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     })
 }
 
