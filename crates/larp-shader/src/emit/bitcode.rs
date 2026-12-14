@@ -495,8 +495,17 @@ impl Module {
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
     /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
     /// a non-finite constant), traced up to `depth` hops through selects, phis,
-    /// bitcasts, negations, and `fabs`.
+    /// bitcasts, negations, `fabs`, and f32 sign-bit `and`/`xor` bit-hacks.
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        let mut budget = 32u32;
+        self.may_be_non_finite_bounded(v, depth, &mut budget)
+    }
+
+    fn may_be_non_finite_bounded(&self, v: V, depth: u32, budget: &mut u32) -> bool {
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
         match v {
             V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
             V::Inst(idx) => {
@@ -512,9 +521,9 @@ impl Module {
                                 // 21 = Exp, 23 = Log, 25 = Rsqrt
                                 Some(21 | 23 | 25) => true,
                                 // 6 = FAbs
-                                Some(6) if depth > 0 => {
-                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
-                                }
+                                Some(6) if depth > 0 => args
+                                    .get(1)
+                                    .is_some_and(|&a| self.may_be_non_finite_bounded(a, depth - 1, budget)),
                                 _ => false,
                             }
                         } else {
@@ -526,23 +535,111 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && self.f32_value(*a) == Some(0.0) =>
                     {
-                        self.may_be_non_finite(*b, depth - 1)
+                        self.may_be_non_finite_bounded(*b, depth - 1, budget)
+                    }
+                    Op::Bin(Bin::And, a, b)
+                        if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
+                    {
+                        if self.int_value(*a).is_some_and(|x| x as u32 == 0x7fff_ffff) {
+                            self.may_be_non_finite_bounded(*b, depth - 1, budget)
+                        } else if self.int_value(*b).is_some_and(|x| x as u32 == 0x7fff_ffff) {
+                            self.may_be_non_finite_bounded(*a, depth - 1, budget)
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Xor, a, b)
+                        if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
+                    {
+                        if self.int_value(*a).is_some_and(|x| x as u32 == 0x8000_0000) {
+                            self.may_be_non_finite_bounded(*b, depth - 1, budget)
+                        } else if self.int_value(*b).is_some_and(|x| x as u32 == 0x8000_0000) {
+                            self.may_be_non_finite_bounded(*a, depth - 1, budget)
+                        } else {
+                            false
+                        }
                     }
                     Op::Select(_, t, f) if depth > 0 => {
-                        self.may_be_non_finite(*t, depth - 1)
-                            || self.may_be_non_finite(*f, depth - 1)
+                        self.may_be_non_finite_bounded(*t, depth - 1, budget)
+                            || self.may_be_non_finite_bounded(*f, depth - 1, budget)
                     }
-                    Op::Phi(arms) if depth > 0 => {
-                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
-                    }
+                    Op::Phi(arms) if depth > 0 => arms
+                        .iter()
+                        .any(|&(a, _)| self.may_be_non_finite_bounded(a, depth - 1, budget)),
                     Op::Cast(Cast::Bitcast, x) if depth > 0 => {
-                        self.may_be_non_finite(*x, depth - 1)
+                        self.may_be_non_finite_bounded(*x, depth - 1, budget)
                     }
                     _ => false,
                 }
             }
             _ => false,
         }
+    }
+
+    /// Strict backward dataflow cone (`SV_Position`, `SV_Depth*`, clip/cull,
+    /// `isSpecialFloat`, `fcmp ord`/`uno`, and LDS feeds) without marking
+    /// local `fdiv` or `may_be_non_finite` binary ops.
+    pub(super) fn strict_fp_cone(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !strict[idx as usize]
+            {
+                strict[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if !self.strict_outputs.is_empty()
+                            && (name.starts_with("dx.op.storeOutput.")
+                                || name.starts_with("dx.op.storeVertexOutput."))
+                            && let Some(&sig_v) = args.get(1)
+                            && let Some(sig_id) = self.int_value(sig_v)
+                            && u32::try_from(sig_id)
+                                .ok()
+                                .is_some_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.isSpecialFloat.")
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, &mut strict, &mut work);
+            });
+        }
+        strict
     }
 
     /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
@@ -1372,8 +1469,8 @@ impl Module {
         }
         w.exit();
 
-        let strict_fp = if self.fast_fp {
-            self.strict_fp_insts()
+        let strict_cone = if self.fast_fp {
+            self.strict_fp_cone()
         } else {
             Vec::new()
         };
@@ -1401,15 +1498,39 @@ impl Module {
                         // `ninf` (0x04) (`0x19` = `UnsafeAlgebra | nsz | arcp`) so
                         // `amdxc64.dll` keeps NaN/Inf guards intact and does not spread
                         // black shadow patches through indirect lighting.
-                        let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
-                        if self.fast_fp
-                            && !strict_fp[i as usize]
-                            && !is_fneg
+                        // Emit LLVM 3.7 fast-math flags outside `strict_fp_cone`:
+                        // - `arcp` (`0x10`, without `nnan`/`ninf`/`nsz`/`UnsafeAlgebra`)
+                        //   on `1.0 / x` reciprocals so backends can emit 1-inst
+                        //   `MUFU.RCP` / `v_rcp_f32` while preserving `1.0 / ±0.0 = ±Inf`
+                        //   and `1.0 / NaN = NaN`.
+                        // - On AMD hosts (`amd_strict_fp()`), strip `nnan` (0x02) and
+                        //   `ninf` (0x04) (`0x19` = `UnsafeAlgebra | nsz | arcp`) on
+                        //   finite `add`/`sub`/`mul` so `amdxc64.dll` keeps NaN/Inf
+                        //   guards intact.
+                        let fmf = if self.fast_fp
+                            && !strict_cone[i as usize]
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
-                            let fmf = if super::amd_strict_fp() { 0x19u64 } else { 0x1fu64 };
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, fmf]);
+                            match op {
+                                Bin::SDiv if self.f32_value(*a) == Some(1.0) => Some(0x10u64),
+                                Bin::Add | Bin::Sub | Bin::Mul => {
+                                    let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                                    if !is_fneg
+                                        && !self.may_be_non_finite(*a, 2)
+                                        && !self.may_be_non_finite(*b, 2)
+                                    {
+                                        Some(if super::amd_strict_fp() { 0x19u64 } else { 0x1fu64 })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(flags) = fmf {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, flags]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }

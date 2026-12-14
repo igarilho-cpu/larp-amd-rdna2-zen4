@@ -3750,12 +3750,7 @@ impl<'a> Lower<'a> {
         {
             alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
         }
-        let has_class_check = insts().any(|i| {
-            matches!(
-                i.name(),
-                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
-            )
-        });
+        let has_class_check = insts().any(is_nan_or_finite_class_check);
         Lower {
             s,
             x,
@@ -6374,8 +6369,8 @@ impl<'a> Lower<'a> {
         }
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
             && !self.has_class_check
-            && !self.s.m.may_be_non_finite(a, 3)
-            && !self.s.m.may_be_non_finite(b, 3);
+            && !self.s.m.may_be_non_finite(a, 5)
+            && !self.s.m.may_be_non_finite(b, 5);
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 
@@ -9373,17 +9368,22 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            let mut raw = Vec::with_capacity(count as usize);
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
                 let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = if first == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(b, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
                 let r = self.s.op(
                     b,
                     "rawBufferLoad.f32",
@@ -9392,9 +9392,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for k in 0..n {
+                    let x = self.s.m.extract(b, r, k);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
             }
             let raw = self.end_guarded(at, &raw);
             let is_cbv = self.s.m.cmp(self.cur, pred::EQ, stride, cbv);
@@ -9432,15 +9434,20 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
+                let a = if first == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(c, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
                 let r = self.s.op(
                     c,
                     "rawBufferLoad.f32",
@@ -9449,9 +9456,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for k in 0..n {
+                    let x = self.s.m.extract(c, r, k);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (first + k) as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -17109,6 +17118,21 @@ pub(super) mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+}
+
+/// Whether `inst` is a float class check (`v_cmp*_class_f32/f16`) that tests
+/// anything beyond pure `±Inf` (`0x204`, bits 2 and 9).
+fn is_nan_or_finite_class_check(inst: &Inst) -> bool {
+    if !matches!(
+        inst.name(),
+        "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+    ) {
+        return false;
+    }
+    !matches!(
+        &inst.fields,
+        Fields::Valu(v) if matches!(v.src.get(1), Some(Operand::Literal(m)) if *m & 0x3ff == 0x204)
+    )
 }
 
 #[cfg(test)]
