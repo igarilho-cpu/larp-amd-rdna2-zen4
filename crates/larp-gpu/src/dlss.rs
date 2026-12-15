@@ -1632,6 +1632,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             code = FFX_OK;
             crate::dlssfg::dispatched(
                 list,
+                state,
                 title_list,
                 &crate::dlssfg::Dispatched {
                     depth,
@@ -1813,6 +1814,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // generated at its present.
             crate::dlssfg::dispatched(
                 list,
+                state,
                 title_list,
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,

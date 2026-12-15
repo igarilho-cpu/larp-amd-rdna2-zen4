@@ -524,6 +524,8 @@ struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     made_for: [D3D12_RESOURCE_DESC; 2],
+    /// The compute pass's views, for copies it writes ([`crate::fginputs`]).
+    views: Option<ID3D12DescriptorHeap>,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -631,8 +633,14 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 }
 
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
-/// If all six are held by lists or presents, this frame skips generation.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+/// If every slot is held by lists or presents, this frame skips generation.
+/// `by_pass`: the shapes the compute pass writes ([`crate::fginputs::plan`]),
+/// where it takes the inputs; else copies like the title's textures.
+fn input_copies(
+    depth: &ID3D12Resource,
+    vectors: &ID3D12Resource,
+    by_pass: Option<[D3D12_RESOURCE_DESC; 2]>,
+) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     // As the title's, less what only its own use needs: a copy is written
@@ -642,7 +650,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
-    let made_for = [like(depth_desc), like(vectors_desc)];
+    let made_for = by_pass.unwrap_or([like(depth_desc), like(vectors_desc)]);
     let mut pool = held(&COPIES);
     let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
         CopySlot::Reuse(index) => return Some(pool[index].clone()),
@@ -653,6 +661,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         depth: texture(&made_for[0], INPUT_REST)?,
         vectors: texture(&made_for[1], INPUT_REST)?,
         made_for,
+        views: match by_pass {
+            Some(_) => Some(crate::fginputs::views(&crate::host::host()?.device)?),
+            None => None,
+        },
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -671,7 +683,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
-pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+///
+/// With `LARP_KEEP_SRV_LAYOUT=1` a compute pass takes them
+/// ([`crate::fginputs`]) and leaves `state` to be set again.
+pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, title_list: This, d: &Dispatched) {
     if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
         return;
     }
@@ -683,10 +698,29 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     };
     let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
-    let Some(copies) = input_copies(depth, vectors) else {
+    let device = crate::host::host().map(|host| &host.device);
+    let by_pass = device.filter(|_| crate::barriers::keep_srv_layout()).and_then(|device| {
+        crate::fginputs::plan(device, &describe(depth).0, &describe(vectors).0, crate::resource::view_format(d.vectors))
+    });
+    let Some(copies) = input_copies(depth, vectors, by_pass.map(|(_, shapes)| shapes)) else {
         pending_input(title_list, None);
         return;
     };
+    if let (Some(device), Some((ways, _)), Some(views)) = (device, by_pass, &copies.views) {
+        // The state the upscaler read both in, just before.
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        list.uses(d.depth, &depth_copy, NON_PIXEL_SHADER_RESOURCE);
+        list.uses(d.vectors, &vectors_copy, NON_PIXEL_SHADER_RESOURCE);
+        let to = [&copies.depth, &copies.vectors];
+        let ran = crate::fginputs::record_in(device, list, views, [depth, vectors], to, ways, INPUT_REST);
+        state.after_foreign(list);
+        if ran {
+            taken(list, title_list, d, copies);
+        } else {
+            pending_input(title_list, None);
+        }
+        return;
+    }
     const COPY_SOURCE: u32 = 0x800;
     const DEPTH_READ: u32 = 0x20;
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
@@ -740,6 +774,12 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         ]);
         crate::barriers::record_textures(&list.list, &back_from_copy);
     }
+    taken(list, title_list, d, copies);
+}
+
+/// `list` writes the frame's depth and motion vectors into `copies`: they
+/// wait, with the rest of what the dispatch said, for the list's submission.
+fn taken(list: &HostList, title_list: This, d: &Dispatched, copies: Arc<InputCopies>) {
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
@@ -1697,6 +1737,7 @@ pub(crate) fn present(
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        p.meter.left(counter, Instant::now());
         p.anew = true;
         p.earlier = None;
         if amd_path {
@@ -2491,6 +2532,9 @@ struct ShownMeter {
     /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
     made_after: Vec<u32>,
     capped: u32,
+    /// The title's frames presented as they are, nothing generated to them: without inputs,
+    /// after a hitch, without a camera, for any other reason.
+    left: [u32; 4],
 }
 
 impl ShownMeter {
@@ -2505,7 +2549,17 @@ impl ShownMeter {
             skipped: 0,
             made_after: Vec::new(),
             capped: 0,
+            left: [0; 4],
         }
+    }
+
+    /// A frame of the title's presented as it is, counted by `counter`. In release builds too:
+    /// frames left out one after another look like frame generation that does nothing, and the
+    /// pictures shown do not say why.
+    fn left(&mut self, counter: &AtomicU64, now: Instant) {
+        let why = [&NO_INPUTS, &UNSTEADY, &NO_CAMERA].iter().position(|c| std::ptr::eq(*c, counter)).unwrap_or(3);
+        self.left[why] += 1;
+        self.turn(now);
     }
 
     /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
@@ -2534,9 +2588,19 @@ impl ShownMeter {
                 Shown::Kept => self.into_kept.push(us),
             }
         }
-        if now.duration_since(self.since) >= Self::EVERY {
-            if let Some(line) = self.summary(now.duration_since(self.since)) {
-                tracing::info!("{line}");
+        self.turn(now);
+    }
+
+    /// Once the span is over: its line, and a new span.
+    fn turn(&mut self, now: Instant) {
+        let over = now.saturating_duration_since(self.since);
+        if over >= Self::EVERY {
+            let (line, left) = (self.summary(over), self.left_out());
+            match (line, left) {
+                (Some(line), Some(left)) => tracing::info!("{line}; {left}"),
+                (Some(line), None) => tracing::info!("{line}"),
+                (None, Some(left)) => tracing::info!("frame generation shown: nothing generated in {:.1} s; {left}", over.as_secs_f64()),
+                (None, None) => {}
             }
             self.since = now;
             self.into_generated.clear();
@@ -2544,7 +2608,20 @@ impl ShownMeter {
             self.skipped = 0;
             self.made_after.clear();
             self.capped = 0;
+            self.left = [0; 4];
         }
+    }
+
+    /// The frames nothing was generated to, by reason; none when there were none.
+    fn left_out(&self) -> Option<String> {
+        let [inputs, hitch, camera, other] = self.left;
+        let all = inputs + hitch + camera + other;
+        (all > 0).then(|| {
+            format!(
+                "{all} of the title's frames presented as they are ({inputs} without depth and motion vectors, {hitch} \
+                 after a hitch, {camera} without a camera, {other} for other reasons)"
+            )
+        })
     }
 
     /// The line for what was counted over `over`; none when nothing generated was shown.
@@ -2812,5 +2889,22 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    /// The frames nothing was generated to are told by reason, in release builds too; none, no words.
+    #[test]
+    fn frames_left_out_are_told_by_reason() {
+        let mut meter = ShownMeter::new();
+        assert_eq!(meter.left_out(), None);
+        let now = meter.since;
+        for counter in [&NO_INPUTS, &NO_INPUTS, &UNSTEADY, &NO_CAMERA, &STEPPED_ASIDE, &FAILED[0]] {
+            meter.left(counter, now);
+        }
+        assert_eq!(meter.left, [2, 1, 1, 2]);
+        let told = meter.left_out().expect("frames were left out");
+        assert!(told.starts_with("6 of the title's frames presented as they are (2 without depth and motion vectors, 1 after a hitch"), "{told}");
+        // A span with nothing shown ends too, and the next starts from none.
+        meter.left(&NO_INPUTS, now + ShownMeter::EVERY);
+        assert_eq!(meter.left, [0; 4]);
     }
 }
