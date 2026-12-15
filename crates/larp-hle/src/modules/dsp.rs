@@ -182,6 +182,28 @@ pub mod conv {
     const FFT_LOG2: u32 = N.trailing_zeros();
     const IFFT_SCALE: f32 = 2.0 / N as f32;
 
+    /// `LARP_DSP_GAIN` (0 to 4, default 1): the volume of what the
+    /// convolution adds (the title's reverb). larp-amd 4.7.4 halves it,
+    /// taking the transform's scale for twice what it should be; the impulse
+    /// response is stored in the coprocessor's own scale, which no one has
+    /// measured, so here it stays as it was unless asked.
+    fn title_gain() -> f32 {
+        static GAIN: OnceLock<f32> = OnceLock::new();
+        *GAIN.get_or_init(|| {
+            let gain = parse_gain(std::env::var("LARP_DSP_GAIN").ok().as_deref());
+            if gain != 1.0 {
+                tracing::info!(gain, "audio DSP: the convolution's volume (LARP_DSP_GAIN)");
+            }
+            gain
+        })
+    }
+
+    fn parse_gain(text: Option<&str>) -> f32 {
+        text.and_then(|t| t.trim().parse::<f32>().ok())
+            .filter(|g| g.is_finite())
+            .map_or(1.0, |g| g.clamp(0.0, 4.0))
+    }
+
     struct FftPlan {
         bit_rev: [u16; N],
         fwd_re: Vec<f32>,
@@ -412,6 +434,7 @@ pub mod conv {
 
             fft(&mut self.fft_re, &mut self.fft_im, true);
 
+            let scale = IFFT_SCALE * title_gain();
             let gain_start = gains[0];
             let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
             for (i, (dst, &re)) in output[..BLOCK]
@@ -420,9 +443,20 @@ pub mod conv {
                 .enumerate()
             {
                 let gain = gain_start + gain_step * (i as f32);
-                *dst = re * IFFT_SCALE * gain;
+                *dst = re * scale * gain;
             }
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_convolution_gain_is_one_unless_a_number_is_asked() {
+        for text in [None, Some(""), Some("alto"), Some("NaN"), Some("1")] {
+            assert_eq!(parse_gain(text), 1.0, "{text:?}");
+        }
+        assert_eq!(parse_gain(Some(" 0.5 ")), 0.5);
+        assert_eq!(parse_gain(Some("-2")), 0.0);
+        assert_eq!(parse_gain(Some("99")), 4.0);
     }
 
     #[cfg(test)]
