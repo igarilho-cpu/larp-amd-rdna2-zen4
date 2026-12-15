@@ -1046,15 +1046,27 @@ impl Shader {
                 }
             }
         }
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if passes != 0 {
-            self.m.optimise(passes);
+        let asked = super::shader_opt();
+        let passes = asked & super::bitcode::opt::MODULE;
+        // The passes for AMD's compiler over the finished graph (`bitcode/opt/joins.rs`).
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        let mut joins = asked & super::bitcode::opt::JOINS;
+        if !compute && asked & super::bitcode::opt::JUMPS_ALL == 0 {
+            joins &= !super::bitcode::opt::JUMPS;
+        }
+        if passes != 0 || joins != 0 {
+            if passes != 0 {
+                self.m.optimise(passes);
+            }
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
                 && self.geometry.is_none()
                 && passes & super::bitcode::opt::GUARDS != 0
             {
                 self.m.guard_material_work();
+            }
+            if joins != 0 {
+                self.m.finish_joins(joins);
             }
             let used = self.m.usage();
             for (flag, used) in [

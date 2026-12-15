@@ -258,6 +258,8 @@ pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   32768 blocks that only jump on are left out of compute programs (`JUMPS`; 65536: of every
+///   stage). On by default on RDNA 2 cards only.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -276,6 +278,9 @@ pub fn shader_opt() -> u32 {
         let asked = value.as_deref().is_some_and(|v| !v.trim().is_empty());
         (shader_passes(value.as_deref(), None, false), asked)
     });
+    // The passes for AMD's compiler over the finished graph (`opt/joins.rs`): measured on RDNA 2
+    // only, so every other host keeps the code it had unless `LARP_SHADER_OPT` names them.
+    let passes = if asked || lower::host_is_rdna2() { passes } else { passes & !bitcode::opt::JOINS };
     if !asked && amd_strict_fp() {
         let mut mask = passes & !(FAST_MUL_LEGACY | CLASS_CONE_MUL);
         if lower::host_is_rdna2() {
@@ -336,13 +341,13 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
+    let all = bitcode::opt::ALL | bitcode::opt::JOINS | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
     let default = if amd && lighting_override(amd_fast) != Some(true) {
         all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
     } else {
         all
     };
-    parsed.map_or(default, |n| n & all)
+    parsed.map_or(default, |n| n & (all | bitcode::opt::JUMPS_ALL))
 }
 
 #[cfg(test)]
@@ -398,6 +403,21 @@ fn rx_9000_devices_are_told_by_vendor_and_id() {
     }
     for id in [0, 0x73df, 0x73f0, 0x744c, 0x7480, 0x754f, 0x7551, 0x758f, 0x7591, 0x75a0] {
         assert!(!rx_9000_device(0x1002, id));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn join_passes_are_for_rdna_2_unless_asked() {
+    use bitcode::opt::{JOINS, JUMPS, JUMPS_ALL};
+    assert_eq!(bitcode::opt::MODULE & (JOINS | JUMPS_ALL), 0);
+    assert_eq!(shader_passes(None, None, false) & JOINS, JOINS);
+    assert_eq!(shader_passes(None, None, false) & JUMPS_ALL, 0);
+    assert_eq!(shader_passes(Some("0x18000"), None, false), JUMPS | JUMPS_ALL);
+    // The mask of v5.5 on an RX 6000 card names none of them.
+    assert_eq!(shader_passes(Some("7935"), None, false) & (JOINS | JUMPS_ALL), 0);
+    if std::env::var_os("LARP_SHADER_OPT").is_none() {
+        assert_eq!(shader_opt() & JOINS, 0, "the tests' host is no RDNA 2 card");
     }
 }
 

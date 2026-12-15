@@ -64,6 +64,7 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod joins;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -95,6 +96,15 @@ pub const WIDE: u32 = 4096;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory.
 pub const DOM_LOADS: u32 = 8192;
+/// A block that only jumps on is left out ([`Module::forward`]), in compute programs.
+/// On by default on RDNA 2 cards (`emit::shader_opt`).
+pub const JUMPS: u32 = 1 << 15;
+/// Not a pass: [`JUMPS`] in programs of every stage, not only compute ones. Only where
+/// `LARP_SHADER_OPT` names it: Edynu measured pixel programs losing a little more than they
+/// gained (RX 6900 XT).
+pub const JUMPS_ALL: u32 = 1 << 16;
+/// The passes of [`joins`], run after every one of [`MODULE`] (`Shader::finish`).
+pub const JOINS: u32 = JUMPS;
 /// The passes over the module.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
@@ -17584,6 +17594,34 @@ mod pr3145_tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    /// The passes of `joins.rs`, alone and after every other one, against the interpreter.
+    #[test]
+    fn join_passes_leave_what_random_programs_store() {
+        let mut left_out = 0;
+        for seed in 1..=400u64 {
+            let plain = random_program(seed);
+            let inputs: Vec<Vec<u32>> = (0..4u32)
+                .map(|n| (0..7u32).map(|i| (seed as u32 ^ n).wrapping_mul(0x9E37_79B9).rotate_left(i * 5)).collect())
+                .collect();
+            let expected: Vec<_> = inputs.iter().map(|i| run(&plain, i)).collect();
+            for before in [0, ALL] {
+                let mut m = random_program(seed);
+                if before != 0 {
+                    m.optimise(before);
+                }
+                let reached = |m: &Module| m.reached().iter().filter(|&&r| r).count();
+                let was = reached(&m);
+                m.finish_joins(JOINS);
+                left_out += was.saturating_sub(reached(&m));
+                for (i, want) in inputs.iter().zip(&expected) {
+                    assert_eq!(&run(&m, i), want, "seed {seed}, after {before}");
+                }
+                m.write();
+            }
+        }
+        assert!(left_out > 100, "{left_out} blocks left out");
     }
 
     #[test]
