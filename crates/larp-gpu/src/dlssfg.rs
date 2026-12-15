@@ -525,7 +525,7 @@ struct InputCopies {
     vectors: ID3D12Resource,
     made_for: [D3D12_RESOURCE_DESC; 2],
     /// The compute pass's views, for copies it writes ([`crate::fginputs`]).
-    views: Option<ID3D12DescriptorHeap>,
+    views: Option<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -2860,7 +2860,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, camera_cut, copy_slot};
+    use super::{Arc, COPY_SLOTS, CopySlot, FAILED, NO_CAMERA, NO_INPUTS, STEPPED_ASIDE, ShownMeter, UNSTEADY, camera_cut, copy_slot};
 
     #[test]
     fn a_camera_jump_is_a_cut_and_a_step_is_not() {
