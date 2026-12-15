@@ -3,7 +3,7 @@
 Starts the game with vodka-rdna on an AMD Radeon card.
 .DESCRIPTION
 Run it from the folder vodka.exe is in (the extracted release). On the first start it
-downloads VODKA's replacement shaders (from VODKA's own v0.6.1 release), Microsoft's Direct3D 12
+downloads VODKA's replacement shaders (from VODKA's own v0.7.0 release), Microsoft's Direct3D 12
 runtime and AMD FidelityFX with get-runtimes.ps1, which checks each file against a pinned SHA-256.
 Then it starts the game.
 .PARAMETER Game

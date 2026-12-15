@@ -7,7 +7,7 @@ Assembles <OutDir>\Larp-v5.4-<profile>\ and <OutDir>\Larp-v5.4-<profile>.zip fro
   bin\launch.ps1                packaging\launch.ps1 (this repo)
   bin\D3D12\D3D12Core.dll       from -RuntimeBin (never d3d12SDKLayers.dll: debug layer only)
   bin\fsr\, fsr-full\, fsr-lite\, fsr-models.json   (fsr-full/lite provisioned by setup-fsr4-models.ps1)
-  bin\shader-replace\           VODKA 0.6.1 replacement shaders, from -RuntimeBin (read only)
+  bin\shader-replace\           VODKA 0.7.0 replacement shaders, from -RuntimeBin (read only)
   bin\SDL3.dll, msvcp140.dll, vcruntime140*.dll, configure.ps1   from -RuntimeBin
   everything in packaging\profiles\<profile>\ (user.env, options.ini, user.ps1, .cmd, settings presets,
   LEIA-ME), data\7952987A\settings.ini from the profile's settings.ini, LICENSE.txt
@@ -15,6 +15,13 @@ The output folder must be new (or one this script made before: it carries .vodka
 already in pacotes-para-envio are never touched. Afterwards the zip is re-read and the gate fails if it
 holds d3d12SDKLayers.dll, misses a required file, or its fsr-full/fsr-lite differ from fsr-models.json.
 SHA256SUMS.txt is written beside the zip.
+
+-Public makes the package of a GitHub release instead: only this project's own files (larp.exe, the
+launcher, the profile, packaging\public and the two download scripts). Nothing of AMD, Microsoft, SDL or
+VODKA's shader pack goes in: Baixar-Componentes.cmd fetches them from their publishers. The gate fails if
+any other binary got in.
+.EXAMPLE
+powershell -NoProfile -File scripts\package-profile.ps1 -Profile zen4-rx6650xt -Version v5.7.1 -Public -Exe target-znver4\release\vodka.exe
 .EXAMPLE
 powershell -NoProfile -File scripts\package-profile.ps1 -Profile zen3-rx6600m-norebar -FsrArchive ..\..\downloads-referencia\fsr4.1.2-cyboman-rx6000-2026-11-22.7z
 .EXAMPLE
@@ -28,6 +35,7 @@ param(
     [string]$FsrArchive,
     [string]$OutDir,
     [string]$Version = 'v5.4',
+    [switch]$Public,
     [switch]$Verify
 )
 $ErrorActionPreference = 'Stop'
@@ -37,8 +45,8 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $root = Split-Path (Split-Path $repo -Parent) -Parent   # ...\Emuladores-GTA6
 if (-not $RuntimeBin) { $RuntimeBin = Join-Path $root 'jogar\Larp\bin' }
-if (-not $OutDir) { $OutDir = Join-Path $root "pacotes-para-envio\$Version-$Profile" }
-$name = "Larp-$Version-$Profile"
+if (-not $OutDir) { $OutDir = Join-Path $root "pacotes-para-envio\$Version-$(if ($Public) { 'publico-' })$Profile" }
+$name = if ($Public) { "vodka-rdna-$Version-$Profile" } else { "Larp-$Version-$Profile" }
 $stage = Join-Path $OutDir $name
 $zip = Join-Path $OutDir "$name.zip"
 $marker = Join-Path $OutDir '.vodka-package'
@@ -56,15 +64,24 @@ function Test-Package([string]$zipPath) {
             if ($k -like '*d3d12sdklayers.dll') { $bad += "forbidden: $k (debug layer)" }
         }
         $prefix = "$name/".ToLowerInvariant()
-        $required = @('bin/larp.exe', 'bin/launch.ps1', 'bin/d3d12/d3d12core.dll', 'bin/fsr/amd_fidelityfx_loader_dx12.dll',
+        $required = if ($Public) {
+            @('bin/larp.exe', 'bin/launch.ps1', 'bin/configure.ps1', 'scripts/get-runtimes.ps1', 'scripts/shader-pack.sha256',
+                'scripts/setup-fsr4-models.ps1', 'baixar-componentes.cmd', 'leia-me.txt', 'license.txt',
+                'user.env', 'options.ini', 'data/7952987a/settings.ini')
+        } else { @('bin/larp.exe', 'bin/launch.ps1', 'bin/d3d12/d3d12core.dll', 'bin/fsr/amd_fidelityfx_loader_dx12.dll',
             'bin/fsr/amd_fidelityfx_upscaler_dx12.dll', 'bin/fsr/amd_fidelityfx_framegeneration_dx12.dll', 'bin/fsr-models.json',
             'bin/fsr-full/amd_fidelityfx_upscaler_dx12.dll', 'bin/fsr-lite/amd_fidelityfx_upscaler_dx12.dll',
-            'user.env', 'options.ini', 'data/7952987a/settings.ini')
+            'user.env', 'options.ini', 'data/7952987a/settings.ini') }
         foreach ($r in $required) { if (-not $entries.ContainsKey($prefix + $r)) { $bad += "missing: $r" } }
-        if (-not @($entries.Keys | Where-Object { $_ -like "$($prefix)bin/shader-replace/*.dxil" }).Count) { $bad += 'missing: bin/shader-replace/*.dxil' }
+        if ($Public) {
+            foreach ($k in $entries.Keys) {
+                if ($k -match '\.(dll|exe|dxil|bin|xs|rpf)$' -and $k -ne ($prefix + 'bin/larp.exe')) { $bad += "not ours to publish: $k" }
+                if ($k -match '/(storage|saves|cache|logs)/|game-dir\.txt$') { $bad += "personal data: $k" }
+            }
+        } elseif (-not @($entries.Keys | Where-Object { $_ -like "$($prefix)bin/shader-replace/*.dxil" }).Count) { $bad += 'missing: bin/shader-replace/*.dxil' }
         $cmds = @($entries.Keys | Where-Object { $_ -match '^[^/]+/[^/]*jogar[^/]*\.cmd$' })
         if ($cmds.Count -lt 4) { $bad += "only $($cmds.Count) Jogar-*.cmd shortcuts (need the 4: Series S/X, Com/Sem RT)" }
-        $manEntry = $entries[$prefix + 'bin/fsr-models.json']
+        $manEntry = if ($Public) { $null } else { $entries[$prefix + 'bin/fsr-models.json'] }
         if ($manEntry) {
             $sr = New-Object IO.StreamReader($manEntry.Open())
             $man = $sr.ReadToEnd() | ConvertFrom-Json; $sr.Dispose()
@@ -99,7 +116,7 @@ if ($Verify) {
         $line = Get-Content -LiteralPath $sums | Where-Object { $_ -like "*$name.zip" } | Select-Object -First 1
         if ($line -and ($line -split '\s+')[0].ToUpperInvariant() -ne (Get-Sha $zip)) { $bad += 'SHA256SUMS.txt does not match the zip' }
     } else { $bad += 'no SHA256SUMS.txt' }
-    if ($bad.Count -eq 0) { Write-Host "PASS $zip (no d3d12SDKLayers.dll, fsr-full/lite match, 4 shortcuts)" -ForegroundColor Green; exit 0 }
+    if ($bad.Count -eq 0) { Write-Host "PASS $zip ($(if ($Public) { 'only our own files' } else { 'no d3d12SDKLayers.dll, fsr-full/lite match' }), 4 shortcuts)" -ForegroundColor Green; exit 0 }
     foreach ($b in $bad) { Write-Host "  - $b" -ForegroundColor Yellow }
     Write-Host "FAIL package_bad=$($bad.Count)" -ForegroundColor Red
     exit 1
@@ -125,10 +142,18 @@ if (Test-Path -LiteralPath $OutDir) {
     Set-Content -LiteralPath $marker -Value "made by scripts\package-profile.ps1 $(Get-Date -Format s)" -Encoding ASCII
 }
 $bin = Join-Path $stage 'bin'
-New-Item -ItemType Directory -Force -Path (Join-Path $bin 'D3D12') | Out-Null
+New-Item -ItemType Directory -Force -Path $bin | Out-Null
 
 Copy-Item -LiteralPath $Exe -Destination (Join-Path $bin 'larp.exe')
 Copy-Item -LiteralPath $launch -Destination (Join-Path $bin 'launch.ps1')
+if ($Public) {
+    Copy-Item -LiteralPath (Join-Path $RuntimeBin 'configure.ps1') -Destination (Join-Path $bin 'configure.ps1')
+    $tools = Join-Path $stage 'scripts'
+    New-Item -ItemType Directory -Path $tools | Out-Null
+    foreach ($f in @('get-runtimes.ps1', 'shader-pack.sha256', 'setup-fsr4-models.ps1')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $f) -Destination (Join-Path $tools $f) }
+    Get-ChildItem -LiteralPath (Join-Path $repo 'packaging\public') -File | Copy-Item -Destination $stage
+} else {
+New-Item -ItemType Directory -Path (Join-Path $bin 'D3D12') | Out-Null
 Copy-Item -LiteralPath (Join-Path $RuntimeBin 'D3D12\D3D12Core.dll') -Destination (Join-Path $bin 'D3D12\D3D12Core.dll')
 foreach ($f in @('SDL3.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'configure.ps1')) {
     $src = Join-Path $RuntimeBin $f
@@ -150,9 +175,10 @@ if ($FsrArchive) {
 } else {
     throw 'Give -FsrArchive (fsr4.1.2-cyboman-rx6000-2026-11-22.7z) or provision the install first.'
 }
+}
 
 foreach ($f in Get-ChildItem -LiteralPath $profileDir -File) {
-    if ($f.Name -eq 'settings.ini') { continue }
+    if ($f.Name -eq 'settings.ini' -or ($Public -and $f.Name -in 'Teste-Noite.cmd', 'LEIA-ME.txt')) { continue }
     Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $stage $f.Name)
 }
 $data = Join-Path $stage 'data\7952987A'
@@ -175,4 +201,4 @@ Write-Host ("  {0}  ({1:n1} MB)  SHA256 {2}" -f $zip, ((Get-Item -LiteralPath $z
 
 $bad = @(Test-Package $zip)
 if ($bad.Count) { foreach ($b in $bad) { Write-Host "  - $b" -ForegroundColor Yellow }; Write-Host "FAIL package_bad=$($bad.Count)" -ForegroundColor Red; exit 1 }
-Write-Host "PASS $zip (no d3d12SDKLayers.dll, fsr-full/lite match, 4 shortcuts)" -ForegroundColor Green
+Write-Host "PASS $zip ($(if ($Public) { 'only our own files' } else { 'no d3d12SDKLayers.dll, fsr-full/lite match' }), 4 shortcuts)" -ForegroundColor Green

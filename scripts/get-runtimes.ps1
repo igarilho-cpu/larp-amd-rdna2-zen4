@@ -5,7 +5,7 @@ Downloads and verifies the Windows x64 runtimes from their publishers.
 Directory containing vodka.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
 Runtimes to install. Defaults to Shaders, D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
-Shaders is VODKA's replacement shaders from VODKA's own v0.6.1 release (skuza-oss/vodka), each
+Shaders is VODKA's replacement shaders from VODKA's own v0.7.0 release (skuza-oss/vodka), each
 file checked against shader-pack.sha256 beside this script.
 Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
 .EXAMPLE
@@ -51,10 +51,10 @@ $shaderFiles = @(if (Test-Path -LiteralPath $shaderPack -PathType Leaf) {
 })
 $runtimes = @{
     Shaders = @{
-        Label = 'VODKA replacement shaders (v0.6.1, from VODKA''s release)'
+        Label = 'VODKA replacement shaders (v0.7.0, from VODKA''s release)'
         Folder = 'shader-replace'
-        Archive = 'https://github.com/skuza-oss/vodka/releases/download/v0.6.1/vodka-win64.zip'
-        ArchiveSha256 = 'C8AD9FE90938B6AD6D34B4731242C82A784F9336A2F5AEF1C100BB2020B69EC4'
+        Archive = 'https://github.com/skuza-oss/vodka/releases/download/v0.7.0/vodka-win64.zip'
+        ArchiveSha256 = '5B13C9A6B0DF6579185E0D856C015AFACCED2A65D93D4817838BA18F98880A19'
         Files = $shaderFiles
     }
     D3D12 = @{

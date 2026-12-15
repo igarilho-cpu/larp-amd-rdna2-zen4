@@ -138,7 +138,7 @@ $args_ += '--'
 if (-not $Intro) { $args_ += '-skipToIIS' }
 # LarpCity build line
 $buildFile = Join-Path $here 'BUILD.txt'
-if (Test-Path -LiteralPath $buildFile) { Write-Host ((Get-Content -LiteralPath $buildFile -TotalCount 1) + ' - official builds: github.com/larpcity/larp/releases') }
+if (Test-Path -LiteralPath $buildFile) { Write-Host ((Get-Content -LiteralPath $buildFile -TotalCount 1) + ' - releases: github.com/igarilho-cpu/larp-amd-rdna2-zen4/releases') }
 Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
 Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget']), FSR frame generation version $($opt['fsr_fg_version'])"
 if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = 'larp.exe' }

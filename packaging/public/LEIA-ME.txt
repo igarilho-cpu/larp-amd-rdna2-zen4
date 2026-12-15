@@ -1,0 +1,39 @@
+﻿Silicon-Limit v5.7.1 (vodka-rdna) - Ryzen Zen 4 + Radeon RX 6000
+
+Este pacote NÃO traz o jogo. Você precisa da sua própria cópia da versão
+de Xbox Series, já extraída (a pasta com game_scarlett_master.exe).
+
+PRECISA DE
+- Ryzen 7000 ou 9000. O larp.exe usa AVX-512 e não abre em Ryzen 5000 ou
+  mais antigo, nem na maioria dos Intel.
+- Placa Radeon com ray tracing. Testado só em uma RX 6650 XT de 8 GB, com
+  ReBAR ligado.
+- Windows 11 e o Visual C++ da Microsoft:
+  https://aka.ms/vs/17/release/vc_redist.x64.exe
+
+INSTALAR DO ZERO
+1. Extraia tudo em uma pasta nova.
+2. Rode Baixar-Componentes.cmd. Ele baixa, dos sites oficiais, os shaders
+   do VODKA 0.7.0, o Direct3D 12 da Microsoft, o FSR da AMD e o SDL3, e
+   confere cada arquivo.
+3. Opcional: para ter o FSR 4 na RX 6000, rode Baixar-FSR4-RX6000.cmd. São
+   arquivos da AMD modificados por terceiros. Sem eles o programa usa o FSR
+   oficial.
+4. Rode configure.cmd e informe a pasta do jogo.
+5. Jogue por um dos 4 atalhos Jogar-Series*. O Series S com ou sem RT usa
+   menos memória de vídeo.
+
+A primeira abertura compila os shaders e demora: uns 15 a 20 minutos.
+
+JÁ TEM UMA VERSÃO ANTERIOR
+1. Guarde uma cópia da sua pasta.
+2. Copie só bin\larp.exe, bin\launch.ps1 e user.env por cima.
+3. NÃO copie a pasta data: a sua tem os seus saves e os seus ajustes.
+
+DENTRO DO JOGO
+- F9 mostra os quadros por segundo. F10 abre o menu de ajustes.
+- O frame generation vem desligado. Ligue no F10; com ele ligado, o F9
+  mostra entre parênteses quantos quadros chegam à tela.
+
+Código-fonte, licença (GPL-3.0-or-later) e créditos:
+https://github.com/igarilho-cpu/larp-amd-rdna2-zen4
