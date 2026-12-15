@@ -10,7 +10,7 @@
 # Silicon-Limit v5.4 (packaging\launch.ps1, both profiles): the FSR 4 model is settings.ini's `fsr4_model`
 # (full | lite, F10, next start), resolved by larp.exe to bin\fsr-full / bin\fsr-lite with bin\fsr as the
 # fallback. USER_FSR_MODEL (v5.1.2 shortcuts) is still mapped to LARP_FSR4_MODEL, with a warning.
-param([switch]$Intro, [switch]$SeriesS)
+param([switch]$Intro, [switch]$SeriesS, [string]$Exe = 'larp.exe', [string]$Log = '')
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -134,8 +134,17 @@ $buildFile = Join-Path $here 'BUILD.txt'
 if (Test-Path -LiteralPath $buildFile) { Write-Host ((Get-Content -LiteralPath $buildFile -TotalCount 1) + ' - official builds: github.com/larpcity/larp/releases') }
 Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
 Write-Host "options.ini: $($opt['frame_rate']) frames a second, stream budget $($opt['stream_budget']), FSR frame generation version $($opt['fsr_fg_version'])"
+if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = 'larp.exe' }
+if ($Exe -match '[\\/]' -or $Exe -match '\.\.') { throw "invalid -Exe (must be a filename in bin\): $Exe" }
+$exePath = Join-Path $bin $Exe
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { throw "missing executable: $exePath" }
+if (-not [string]::IsNullOrWhiteSpace($Log)) {
+    if ($Log -match '[\\/]' -or $Log -match '\.\.') { throw "invalid -Log (must be a filename in logs\): $Log" }
+    $log = Join-Path (Split-Path -Parent $log) $Log
+}
+Write-Host "exe:  $exePath"
 Write-Host "log:  $log"
-$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `
+$p = Start-Process -FilePath $exePath -ArgumentList $args_ -NoNewWindow -PassThru `
     -RedirectStandardOutput $log -RedirectStandardError "$log.err"
 $null = $p.Handle
 $p.WaitForExit()
