@@ -61,7 +61,7 @@ if ($opt['fsr_fg_version'] -ne 'default') { $env:LARP_FSR_FG_VERSION = $opt['fsr
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
-$log = Join-Path $logs 'play.log'
+$logPath = Join-Path $logs 'play.log'
 Set-Location $here
 
 # Your own settings: user.env and user.ps1 in the package's folder, beside options.ini. No zip carries them, so
@@ -140,15 +140,15 @@ $exePath = Join-Path $bin $Exe
 if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { throw "missing executable: $exePath" }
 if (-not [string]::IsNullOrWhiteSpace($Log)) {
     if ($Log -match '[\\/]' -or $Log -match '\.\.') { throw "invalid -Log (must be a filename in logs\): $Log" }
-    $log = Join-Path (Split-Path -Parent $log) $Log
+    $logPath = Join-Path $logs $Log
 }
 Write-Host "exe:  $exePath"
-Write-Host "log:  $log"
+Write-Host "log:  $logPath"
 $p = Start-Process -FilePath $exePath -ArgumentList $args_ -NoNewWindow -PassThru `
-    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    -RedirectStandardOutput $logPath -RedirectStandardError "$logPath.err"
 $null = $p.Handle
 $p.WaitForExit()
-Get-Content "$log.err" | Add-Content $log
-Remove-Item -LiteralPath "$log.err"
+Get-Content "$logPath.err" | Add-Content $logPath
+Remove-Item -LiteralPath "$logPath.err"
 Write-Host "exit $($p.ExitCode)"
 exit $p.ExitCode
