@@ -230,6 +230,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Fsr4Model => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "full" => Some(0.0),
             "1" | "lite" => Some(1.0),
+            "2" | "lite-fast" | "lite_fast" | "litefast" => Some(2.0),
             _ => None,
         },
         // DLSS sharpening filter: rcas (0) or cas (1).
@@ -308,7 +309,13 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         // Read once, when the FidelityFX runtime loads (after this, at start).
         Target::Fsr4Model => larp_gpu::ffx::ask_fsr4_model(value.map(|v| {
-            if v >= 0.5 { larp_gpu::ffx::Fsr4Model::Lite } else { larp_gpu::ffx::Fsr4Model::Full }
+            if v >= 1.5 {
+                larp_gpu::ffx::Fsr4Model::LiteFast
+            } else if v >= 0.5 {
+                larp_gpu::ffx::Fsr4Model::Lite
+            } else {
+                larp_gpu::ffx::Fsr4Model::Full
+            }
         })),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),

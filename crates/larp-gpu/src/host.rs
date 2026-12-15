@@ -5093,6 +5093,30 @@ pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
+/// Silicon-Limit v5.5 (vodka 0.7.3 CardConstPool): global 32 MiB spare-capped pool
+/// of 1 MiB `Pool::Bind` constant buffers recycled across command lists on reset,
+/// avoiding hundreds of MiB of Bind VRAM pinned by idle command lists.
+const CARD_CONST_SPARE_MAX: usize = 32;
+
+static CARD_CONST_POOL: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+fn take_card_const_slab() -> Option<ID3D12Resource> {
+    CARD_CONST_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop()
+}
+
+fn give_card_const_slab(slab: ID3D12Resource) {
+    let overflow = {
+        let mut pool = CARD_CONST_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < CARD_CONST_SPARE_MAX {
+            pool.push(slab);
+            None
+        } else {
+            Some(slab)
+        }
+    };
+    drop(overflow);
+}
+
 /// Whether a title buffer copy (`Step::Copy`) whose source bytes a
 /// flight's shaders write is done on the card in queue order instead of
 /// settling the submission (with the relay's exact mode).
@@ -11630,11 +11654,11 @@ impl HostList {
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if dirty & DIRTY_CARD_CONSTANTS != 0
-            && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && let Some((buffer, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take()
         {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+            // Silicon-Limit v5.5 (vodka 0.7.3 CardConstPool): return the 1 MiB Bind slab
+            // to the 32 MiB spare-capped global pool instead of pinning VRAM per idle list.
+            give_card_const_slab(buffer);
         }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12364,8 +12388,11 @@ impl HostList {
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
+            let buffer = take_card_const_slab().or_else(|| {
+                let b = host.uav_buffer(Pool::Bind, SIZE)?;
+                name(&b, || "list constants on the card".into());
+                Some(b)
+            })?;
             *c = Some((buffer, 0, false));
         }
         let (buffer, used, readable) = c.as_mut()?;

@@ -588,7 +588,8 @@ fn release(kind: Kind, released: Option<Heap>) {
 }
 
 /// Shorter idle threshold for empty card heaps once VRAM exceeds the OS budget.
-const OVER_BUDGET_IDLE_MS: u64 = 1_000;
+/// Silicon-Limit v5.5: lowered from 1_000 ms to 250 ms for faster 8 GB Zero-Spill reclaim.
+const OVER_BUDGET_IDLE_MS: u64 = 250;
 
 fn spare_idle_for(empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)

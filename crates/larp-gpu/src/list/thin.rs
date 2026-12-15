@@ -614,11 +614,20 @@ impl Recording {
                         return;
                     };
                     if inner.back == 0 {
+                        // Silicon-Limit v5.5 (#2091): acquire backing list outside `self.inner` lock.
+                        drop(inner);
                         let b = back_list(self.kind) as usize;
-                        inner.back = b;
-                        self.back_ptr.store(b, Release);
+                        let mut inner = held(&self.inner);
+                        if inner.back == 0 {
+                            inner.back = b;
+                            self.back_ptr.store(b, Release);
+                            back = b as This;
+                        } else {
+                            back = inner.back as This;
+                        }
+                    } else {
+                        back = inner.back as This;
                     }
-                    back = inner.back as This;
                     (chunk, false)
                 }
             };
@@ -761,11 +770,10 @@ fn demand_boost(on: bool) {
     }
 }
 
-/// The next recording to translate: the first one a submission is blocked on, else the oldest.
+/// The next recording to translate: always prioritize recordings a submission is
+/// already blocked on (Ravana b873183a / vodka #2091), then FIFO.
 fn next_ready(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
-    if priority_mode() == PriorityMode::Demand
-        && let Some(at) = ready.iter().position(|r| r.waiters.load(Acquire) != 0)
-    {
+    if let Some(at) = ready.iter().position(|r| r.waiters.load(Acquire) != 0) {
         return ready.remove(at);
     }
     ready.pop_front()

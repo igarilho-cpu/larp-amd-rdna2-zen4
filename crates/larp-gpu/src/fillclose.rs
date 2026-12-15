@@ -89,14 +89,10 @@ impl AtClose {
         }
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        for &(dst, src, len) in &self.fills {
-            // Its source in place where views the runtime mapped show it
-            // (`crate::safecopy::read`), as the step at submission reads it.
-            let read = crate::safecopy::step();
-            // With the check, the bytes are kept for [`Self::check`].
-            #[cfg(feature = "diagnostics")]
-            {
+        {
+            let started = std::time::Instant::now();
+            for &(dst, src, len) in &self.fills {
+                let read = crate::safecopy::step();
                 let offset = self.kept.len();
                 self.kept.resize(offset + len, 0);
                 crate::host::copy_mapped(self.kept[offset..].as_mut_ptr(), src as *const u8, len, false);
@@ -104,17 +100,10 @@ impl AtClose {
                 // which it holds until its reset; `kept` is ours.
                 unsafe { std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len) };
                 self.copied.push((src, len, offset));
+                crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
+                drop(read);
+                add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
             }
-            #[cfg(not(feature = "diagnostics"))]
-            crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-            #[cfg(feature = "diagnostics")]
-            crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
-            drop(read);
-            #[cfg(feature = "diagnostics")]
-            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
-        }
-        #[cfg(feature = "diagnostics")]
-        {
             let n = self.fills.len() as u64;
             if closed {
                 add(at::DONE, n);
@@ -126,7 +115,55 @@ impl AtClose {
             }
         }
         #[cfg(not(feature = "diagnostics"))]
-        let _ = closed;
+        {
+            let _ = closed;
+            // Ported from larpcity/larp #5409 (Revive #154): batch global lock checks
+            // once across the bounding source span instead of per-fill locking (48x faster).
+            let mut min_src = usize::MAX;
+            let mut max_end = 0usize;
+            let mut overflow = false;
+            for &(_, src, len) in &self.fills {
+                if len == 0 {
+                    continue;
+                }
+                if let Some(end) = src.checked_add(len) {
+                    min_src = min_src.min(src);
+                    max_end = max_end.max(end);
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+            let mut used_fast = false;
+            let mut failed: Vec<usize> = Vec::new();
+            if !overflow && min_src < max_end {
+                let span = max_end - min_src;
+                if !crate::regions::touches_taken(min_src, span)
+                    && crate::regions::in_committed_heap(min_src, span)
+                {
+                    for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
+                        if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                            failed.push(i);
+                        }
+                    }
+                    used_fast = true;
+                }
+            }
+            if !used_fast {
+                for &(dst, src, len) in &self.fills {
+                    let read = crate::safecopy::step();
+                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    drop(read);
+                }
+            } else if !failed.is_empty() {
+                for i in failed {
+                    let (dst, src, len) = self.fills[i];
+                    let read = crate::safecopy::step();
+                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    drop(read);
+                }
+            }
+        }
         self.fills.clear();
     }
 
