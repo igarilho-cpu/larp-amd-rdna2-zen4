@@ -1166,8 +1166,40 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// clock's own for that queue ([`Host::card_sent`]). A thread of the clock
 /// per queue waits for the newest signal on it and notes the moment the
 /// card reached it with nothing newer sent; the next send to that queue
-/// ends that queue's idle stretch.
+/// ends that queue's idle stretch. Only while something reads it
+/// ([`card_clock_on`]).
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Whether the card's clock runs ([`card_clock_on`]): 0 not yet; 1 since
+/// within the frame line's current second, which it did not measure whole;
+/// 2 since before.
+static CLOCK_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether the card's clock runs, started at the first ask where something
+/// reads it: the frame line's report of it ([`card_clock_line`]: debug
+/// lines, which a diagnostics build logs), the performance panel's busy
+/// share of the card (`crate::overlay::perf`, once shown), or
+/// `LARP_CARD_CLOCK=1`. Once on it stays on. Off, a send to a host queue
+/// is not followed by the clock's signal ([`Host::card_sent`]) and its
+/// threads do not wake: only those read the clock's fences, nothing on the
+/// card waits for them. (Edynu/larp-amd-rdna 1ac25f1.)
+fn card_clock_on() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if CLOCK_ON.load(Relaxed) != 0 {
+        return true;
+    }
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| v.trim() == "1"));
+    let on = if asked || tracing::enabled!(tracing::Level::DEBUG) {
+        2
+    } else if crate::overlay::perf::shown() {
+        1
+    } else {
+        return false;
+    };
+    let _ = CLOCK_ON.compare_exchange(0, on, Relaxed, Relaxed);
+    true
+}
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -1417,6 +1449,16 @@ fn presents_ahead_line() {
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    // Not running, or not for the whole second: no share (NaN, which the
+    // panel does not show) and no line.
+    match CLOCK_ON.load(Ordering::Relaxed) {
+        2 => {}
+        1 => {
+            CLOCK_ON.store(2, Ordering::Relaxed);
+            return f64::NAN;
+        }
+        _ => return f64::NAN,
+    }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -1427,6 +1469,25 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
         busy
     );
     busy
+}
+
+#[cfg(test)]
+mod card_clock_tests {
+    use super::*;
+
+    #[test]
+    fn the_line_gives_no_share_until_the_clock_ran_a_whole_second() {
+        CLOCK_ON.store(0, Ordering::Relaxed);
+        CARD_CLOCK_US[0].store(1, Ordering::Relaxed);
+        assert!(card_clock_line(60.0, 16.6).is_nan());
+        assert_eq!(CARD_CLOCK_US[0].load(Ordering::Relaxed), 0);
+        CLOCK_ON.store(1, Ordering::Relaxed);
+        assert!(card_clock_line(60.0, 16.6).is_nan());
+        assert_eq!(CLOCK_ON.load(Ordering::Relaxed), 2);
+        // 1 ms a frame with nothing of ours queued, in frames of 10 ms.
+        CARD_CLOCK_US[0].store(60 * 1000, Ordering::Relaxed);
+        assert!((card_clock_line(60.0, 10.0) - 90.0).abs() < 1e-9);
+    }
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes), since the
@@ -7091,8 +7152,12 @@ impl Host {
         }
     }
 
-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send once
+    /// something reads it ([`card_clock_on`]); `None` before.
     fn card_clock(&self) -> Option<&'static CardClock> {
+        if !card_clock_on() {
+            return None;
+        }
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
