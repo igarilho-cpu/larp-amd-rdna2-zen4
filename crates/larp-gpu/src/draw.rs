@@ -4898,6 +4898,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        order_after(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7974,6 +7975,9 @@ impl State {
                 )
             }
         }
+        if kind == DISPATCH {
+            order_after(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7986,6 +7990,17 @@ impl State {
             inc_drawn();
         }
         true
+    }
+}
+
+/// After a dispatch of `p`: the wait of the layer's own its program has, if
+/// any (`crate::barriers::Wait::after_dispatch`: the window cull's).
+fn order_after(list: &HostList, p: &HostPipeline) {
+    let Some(stage) = p.stages.first() else { return };
+    if let Some(wait) = crate::barriers::Wait::after_dispatch(&stage.shader.hash) {
+        crate::barriers::wait(list, wait);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("window cull: dispatched; its writes ordered before later work"));
     }
 }
 
