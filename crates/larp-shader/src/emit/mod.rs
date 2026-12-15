@@ -261,6 +261,8 @@ pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
 ///   32768 blocks that only jump on are left out of compute programs (`JUMPS`; 65536: of every
 ///   stage). On by default on RDNA 2 cards only.
+///   131072 a join entered from the side inside a loop is copied into the blocks that branch
+///   to it (`TAILS`). On by default on RDNA 2 cards only.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

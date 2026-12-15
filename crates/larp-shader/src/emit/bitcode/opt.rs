@@ -103,8 +103,12 @@ pub const JUMPS: u32 = 1 << 15;
 /// `LARP_SHADER_OPT` names it: Edynu measured pixel programs losing a little more than they
 /// gained (RX 6900 XT).
 pub const JUMPS_ALL: u32 = 1 << 16;
+/// A join entered from the side inside a loop is copied into each block that branches to it
+/// ([`Module::tails`]), in programs of every stage, after [`JUMPS`]. On by default on RDNA 2
+/// cards (`emit::shader_opt`).
+pub const TAILS: u32 = 1 << 17;
 /// The passes of [`joins`], run after every one of [`MODULE`] (`Shader::finish`).
-pub const JOINS: u32 = JUMPS;
+pub const JOINS: u32 = JUMPS | TAILS;
 /// The passes over the module.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
@@ -17232,6 +17236,8 @@ mod pr3145_tests {
         regs: Vec<V>,
         conds: Vec<V>,
         cur: usize,
+        /// Whether [`Gen::code`] makes joins entered from the side.
+        side: bool,
         input: V,
         table: V,
         wave: V,
@@ -17381,6 +17387,7 @@ mod pr3145_tests {
                 match self.next(8) {
                     0 | 1 if depth > 0 => self.branch(depth - 1),
                     2 if depth > 0 => self.repeat(depth - 1),
+                    3 if self.side && depth > 0 => self.side_entry(depth - 1),
                     _ => self.statement(),
                 }
             }
@@ -17420,6 +17427,59 @@ mod pr3145_tests {
             }
             self.cur = join;
             self.last = None;
+        }
+
+        /// Two arms of a three-way choice share their tail while the third jumps past it
+        /// (the console compiler's tail merging): `c1 ? A : (c2 ? B : C)`, A and B through S.
+        fn side_entry(&mut self, depth: u32) {
+            let i32t = self.k.m.int(32);
+            let [a, m, b, c, s, j] = std::array::from_fn(|_| self.k.m.new_block());
+            let (c1, c2) = (self.cond(), self.cond());
+            self.k.m.terminate(self.cur, Term::CondBr(c1, a, m));
+            self.k.m.terminate(m, Term::CondBr(c2, b, c));
+            let (before, known) = (self.regs.clone(), self.conds.len());
+            let mut ends = Vec::new();
+            for arm in [a, b, c] {
+                self.regs = before.clone();
+                self.cur = arm;
+                self.last = None;
+                if self.next(3) != 0 {
+                    self.code(depth);
+                }
+                self.conds.truncate(known);
+                ends.push((self.cur, std::mem::take(&mut self.regs)));
+            }
+            let join = |g: &mut Self, at: usize, from: [(usize, Vec<V>); 2]| {
+                for (block, _) in &from {
+                    g.k.m.terminate(*block, Term::Br(at));
+                }
+                g.regs = (0..from[0].1.len())
+                    .map(|r| {
+                        let p = g.k.m.phi(at, i32t);
+                        g.k.m.set_phi(p, from.iter().map(|(block, regs)| (regs[r], *block)).collect());
+                        p
+                    })
+                    .collect();
+                g.cur = at;
+                g.last = None;
+            };
+            let third = ends.pop().expect("three arms");
+            let [first, second] = <[_; 2]>::try_from(ends).expect("two arms");
+            join(self, s, [first, second]);
+            // The tail: values read further down it, and a store no lane shares.
+            for _ in 0..2 {
+                let (d, x, y) = (self.next(5) as usize, self.value(), self.value());
+                self.regs[d] = self.k.m.bin(s, Bin::Add, x, y);
+            }
+            let at = self.k.m.i32(69);
+            let v = self.value();
+            self.k.m.call(s, self.k.writes, vec![at, v]);
+            if self.next(2) == 0 {
+                self.branch(0);
+            }
+            self.conds.truncate(known);
+            let tail = (self.cur, std::mem::take(&mut self.regs));
+            join(self, j, [tail, third]);
         }
 
         /// A loop that runs at most a few times, every register joined at
@@ -17464,6 +17524,11 @@ mod pr3145_tests {
     }
 
     fn random_program(seed: u64) -> Module {
+        random_program_with(seed, false)
+    }
+
+    /// `side`: with joins entered from the side ([`Gen::side_entry`]).
+    fn random_program_with(seed: u64, side: bool) -> Module {
         let mut k = kit();
         let i32t = k.m.int(32);
         let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
@@ -17488,6 +17553,7 @@ mod pr3145_tests {
             regs: Vec::new(),
             conds: Vec::new(),
             cur: b,
+            side,
             input,
             table,
             wave,
@@ -17594,6 +17660,35 @@ mod pr3145_tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    /// [`TAILS`] copies joins entered from the side, and every path still stores the same.
+    #[test]
+    fn copied_tails_leave_what_random_programs_store() {
+        let mut copied = 0;
+        for seed in 1..=1500u64 {
+            let plain = random_program_with(seed, true);
+            let inputs: Vec<Vec<u32>> = (0..5u32)
+                .map(|n| (0..7u32).map(|i| (seed as u32 ^ n).wrapping_mul(0x9E37_79B9).rotate_left(i * 5)).collect())
+                .collect();
+            let expected: Vec<_> = inputs.iter().map(|i| run(&plain, i)).collect();
+            for (before, joins) in [(0, TAILS), (0, JOINS), (ALL, JOINS)] {
+                let mut m = random_program_with(seed, true);
+                if before != 0 {
+                    m.optimise(before);
+                }
+                // (as `finish_joins` runs them, with the count)
+                if joins & JUMPS != 0 {
+                    m.forward();
+                }
+                copied += m.tails();
+                for (i, want) in inputs.iter().zip(&expected) {
+                    assert_eq!(&run(&m, i), want, "seed {seed}, after {before}, joins {joins}");
+                }
+                m.write();
+            }
+        }
+        assert!(copied > 500, "{copied} tails copied");
     }
 
     /// The passes of `joins.rs`, alone and after every other one, against the interpreter.
