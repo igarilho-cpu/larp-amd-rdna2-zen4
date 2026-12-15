@@ -14,7 +14,8 @@ With -Baseline: mean FPS >= baseline - FpsTolerancePct %, hitches <= baseline + 
 With -ZeroSpill (profile B gate): card_mb <= target in >= 95 % of summaries, median level <= 1,
 median free_in_layer_heaps_mb <= 250, median Copies <= 450.
 v5.6, always printed: ms/frame by band of draws (with -Baseline, against the other log in the same band), the
-title fence wait counters (wake: the CPU slept for the card). From a log of launch.ps1 -CardTimes
+title fence wait counters (wake: the CPU slept for the card). v5.7: each band is split by whether the card was the
+limit (submissions waited 2 ms a frame or more for it), and a hitch no part explains counts as sem_causa. From a log of launch.ps1 -CardTimes
 (Teste-Noite.cmd): the graphics queue, idle gaps and RT builds by band of draws, and the Top 40, each entry
 marked [shader-replace / RT] (bin\shader-replace has <hash>.*.dxil: our translator's passes do not touch it),
 [traduzido larp-shader] (they do) or [camada] (the layer's own work). -From/-To (HH:mm:ss, the log's UTC clock)
@@ -56,6 +57,8 @@ function Get-Pct([double[]]$v, [double]$p) {
     return [double]$s[$i]
 }
 
+# A report whose submissions waited this long a frame for the card: the card is the limit there.
+$script:CardBoundMs = 2.0
 # Bands of draws a frame: the same work compared with the same work.
 $script:Bands = @(
     @{ Name = '200-2k'; Lo = 200; Hi = 2000 }, @{ Name = '2k-3k'; Lo = 2000; Hi = 3000 }, @{ Name = '3k-4k'; Lo = 3000; Hi = 4000 },
@@ -147,8 +150,11 @@ function Read-PlayLog([string]$path) {
             }
             $band = if ($dm.Success) { Get-Band ([int]$dm.Groups[1].Value) } else { '' }
             if ($band) {
-                if (-not $r.Band.ContainsKey($band)) { $r.Band[$band] = [pscustomobject]@{ N = 0; Ms = 0.0; Draws = 0.0; CardN = 0; Graphics = 0.0; Compute = 0.0; Unsent = 0.0; Between = 0.0; Rt = 0.0 } }
+                if (-not $r.Band.ContainsKey($band)) { $r.Band[$band] = [pscustomobject]@{ N = 0; Ms = 0.0; Draws = 0.0; CardN = 0; Graphics = 0.0; Compute = 0.0; Unsent = 0.0; Between = 0.0; Rt = 0.0; LimN = 0; LimMs = 0.0 } }
                 $b = $r.Band[$band]; $b.N++; $b.Ms += [double]$f.Groups[2].Value; $b.Draws += [double]$dm.Groups[1].Value
+                # "N ms on the GPU" is the time submissions stood waiting for the card to land a flight.
+                $gw = [regex]::Match($line, '([\d.]+) ms on the GPU')
+                if ($gw.Success -and [double]$gw.Groups[1].Value -ge $script:CardBoundMs) { $b.LimN++; $b.LimMs += [double]$f.Groups[2].Value }
             }
             continue
         }
@@ -195,6 +201,12 @@ function Read-PlayLog([string]$path) {
             foreach ($p in $parts) {
                 if ($vals.ContainsKey($p) -and [double]$vals[$p] -gt $bestV) { $bestV = [double]$vals[$p]; $best = $p }
             }
+            # A part under 40% of the interval explains nothing. The title's own wait for the card
+            # (title_fence_ms, v5.7) goes last: it also covers what the parts above held back.
+            if ($vals.ContainsKey('dt_ms') -and $bestV -lt 0.4 * [double]$vals['dt_ms']) {
+                $fence = if ($vals.ContainsKey('title_fence_ms')) { [double]$vals['title_fence_ms'] } else { 0.0 }
+                $best = if ($fence -ge 0.4 * [double]$vals['dt_ms']) { 'title_fence_ms' } else { 'sem_causa' }
+            }
             if ($best) { $r.Dominant[$best] = 1 + [int]($r.Dominant[$best]) }
             continue
         }
@@ -219,7 +231,7 @@ function Read-PlayLog([string]$path) {
     $r.UnderTargetPct = if ($r.Card.Count) { 100.0 * $under / $r.Card.Count } else { [double]::NaN }
     $r.OverBudget = $over
     $prep = [int]$r.Dominant['prep_ms']
-    $gpuDom = [int]$r.Dominant['gpu_wait_ms']
+    $gpuDom = [int]$r.Dominant['gpu_wait_ms'] + [int]$r.Dominant['title_fence_ms']
     $r.PrepShare = if ($r.Hitches) { 100.0 * $prep / $r.Hitches } else { 0.0 }
     $r.GpuShare = if ($r.Hitches) { 100.0 * $gpuDom / $r.Hitches } else { 0.0 }
     $r.GpuWaitMean = if ($r.GpuWait.Count) { ($r.GpuWait | Measure-Object -Average).Average } else { 0.0 }
@@ -261,6 +273,11 @@ function Write-Bands($r, $base) {
         }
         if ($b.CardN) { $s += "   | GPU: fila grafica {0:n1} ms, compute {1:n1}, ociosa (nada enviado) {2:n1}, entre listas {3:n1}, montagem de RT {4:n2}" -f ($b.Graphics / $b.CardN), ($b.Compute / $b.CardN), ($b.Unsent / $b.CardN), ($b.Between / $b.CardN), ($b.Rt / $b.CardN) }
         Write-Host $s
+        if ($b.LimN) {
+            $lim = $b.LimMs / $b.LimN
+            $rest = if ($b.N -gt $b.LimN) { "placa folgada {0:n1} ms ({1})" -f (($b.Ms - $b.LimMs) / ($b.N - $b.LimN)), ($b.N - $b.LimN) } else { 'nenhuma com a placa folgada' }
+            Write-Host ("               placa no limite {0:n1} ms ({1})  |  {2}" -f $lim, $b.LimN, $rest)
+        }
     }
     if ($r.FenceFirst -and $r.FenceLast -and -not [object]::ReferenceEquals($r.FenceFirst, $r.FenceLast)) {
         $fast = $r.FenceLast.Fast - $r.FenceFirst.Fast; $wake = $r.FenceLast.Wake - $r.FenceFirst.Wake
