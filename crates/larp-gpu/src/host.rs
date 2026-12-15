@@ -1690,7 +1690,8 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub(crate) const HITCH_TITLE_FENCE: usize = 10;
+static HITCH_US: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -1698,6 +1699,13 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     if us > 0 && hitch_threshold_us() != 0 {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
+}
+
+/// The time a thread of the title slept on one of its own fences, which the
+/// card signals (the title's fence wait hook): `title_fence_ms` of the hitch
+/// line. Without it a frame held by the card shows no cause there.
+pub fn note_title_fence_wait(waited: std::time::Duration) {
+    note_hitch_us(HITCH_TITLE_FENCE, waited.as_micros() as u64);
 }
 
 fn hitch_threshold_us() -> u64 {
@@ -14551,6 +14559,7 @@ impl Meter {
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    title_fence_ms = format_args!("{:.1}", h_us[HITCH_TITLE_FENCE] as f64 / 1e3),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
