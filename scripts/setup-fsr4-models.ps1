@@ -50,7 +50,7 @@ $BasePins = @{
     $Loader   = 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB'
     $FrameGen = 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6'
 }
-$Models = [ordered]@{ full = 'exact'; lite = '4.1.2l-exact'; 'lite-fast' = '4.1.2l-lossy' }
+$Models = [ordered]@{ full = 'exact'; lite = '4.1.2l-exact' }
 
 function Get-Sha([string]$p) { (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToUpperInvariant() }
 

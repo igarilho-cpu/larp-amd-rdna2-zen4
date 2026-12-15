@@ -355,7 +355,6 @@ pub fn prepare() -> Result<String, String> {
 pub enum Fsr4Model {
     Full,
     Lite,
-    LiteFast,
 }
 
 impl Fsr4Model {
@@ -363,21 +362,19 @@ impl Fsr4Model {
         match self {
             Fsr4Model::Full => "full",
             Fsr4Model::Lite => "lite",
-            Fsr4Model::LiteFast => "lite-fast",
         }
     }
 
     fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
             "full" | "fsr4" | "fsr4-full" | "exact" => Some(Fsr4Model::Full),
-            "lite" | "fsr4-lite" | "4.1.2l" | "4.1.2l-exact" => Some(Fsr4Model::Lite),
-            "lite-fast" | "lite_fast" | "litefast" | "4.1.2l-lossy" => Some(Fsr4Model::LiteFast),
+            "lite" | "fsr4-lite" | "4.1.2l" => Some(Fsr4Model::Lite),
             _ => None,
         }
     }
 }
 
-/// 0: not asked (default), 1 full, 2 lite, 3 lite-fast.
+/// 0: not asked (default), 1 full, 2 lite.
 static FSR4_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// What the settings ask for (`None`: the default, full). Before [`prepare`].
@@ -386,7 +383,6 @@ pub fn ask_fsr4_model(model: Option<Fsr4Model>) {
         None => 0,
         Some(Fsr4Model::Full) => 1,
         Some(Fsr4Model::Lite) => 2,
-        Some(Fsr4Model::LiteFast) => 3,
     };
     FSR4_ASKED.store(v, std::sync::atomic::Ordering::Relaxed);
 }
@@ -396,15 +392,11 @@ pub fn ask_fsr4_model(model: Option<Fsr4Model>) {
 fn requested_fsr4_model() -> Fsr4Model {
     let legacy = std::env::var("LARP_FSR_MODEL").ok().filter(|v| !v.trim().is_empty());
     match FSR4_ASKED.load(std::sync::atomic::Ordering::Relaxed) {
-        v @ (1..=3) => {
-            if let Some(leg) = legacy {
-                tracing::warn!("FSR: LARP_FSR_MODEL={leg} is retired and ignored; fsr4_model / LARP_FSR4_MODEL decide");
+        1 | 2 => {
+            if let Some(v) = legacy {
+                tracing::warn!("FSR: LARP_FSR_MODEL={v} is retired and ignored; fsr4_model / LARP_FSR4_MODEL decide");
             }
-            match v {
-                2 => Fsr4Model::Lite,
-                3 => Fsr4Model::LiteFast,
-                _ => Fsr4Model::Full,
-            }
+            if FSR4_ASKED.load(std::sync::atomic::Ordering::Relaxed) == 2 { Fsr4Model::Lite } else { Fsr4Model::Full }
         }
         _ => match legacy {
             Some(v) => match Fsr4Model::parse(&v) {
@@ -413,7 +405,7 @@ fn requested_fsr4_model() -> Fsr4Model {
                     m
                 }
                 None => {
-                    tracing::warn!("FSR: LARP_FSR_MODEL={v} is retired and not a model (full, lite, lite-fast); full is used");
+                    tracing::warn!("FSR: LARP_FSR_MODEL={v} is retired and not a model (full, lite); full is used");
                     Fsr4Model::Full
                 }
             },
