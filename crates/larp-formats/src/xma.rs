@@ -102,6 +102,25 @@ pub struct Frame {
 struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
+    /// The packet where a second input buffer begins in `data`
+    /// ([`read_frame_across`]; [`NO_SEAM`] for one buffer): the stream goes
+    /// on there only if the first buffer's packets lead to it exactly.
+    seam: usize,
+}
+
+/// [`Cursor::seam`] of one buffer.
+const NO_SEAM: usize = usize::MAX;
+
+/// The packet the stream goes on in after packet `previous - 1`, which
+/// says `skip` packets of other streams follow it; `None` when that jumps
+/// over the seam. Where an interleaved stream goes on in the next buffer
+/// when its last packet in the first says other streams' packets follow
+/// is not documented, so such a frame is not read across ([`Across::Skip`]).
+/// A skip that lands on the seam itself goes on there. With one buffer,
+/// always `previous + skip`.
+fn next_packet(previous: usize, skip: usize, seam: usize) -> Option<usize> {
+    let next = previous + skip;
+    (previous > seam || next <= seam).then_some(next)
 }
 
 impl Cursor<'_> {
@@ -111,7 +130,7 @@ impl Cursor<'_> {
             let previous = self.pos / PACKET_BITS;
             if previous > 0 {
                 let skip = packet(self.data, previous - 1)?.skip as usize;
-                self.pos = (previous + skip) * PACKET_BITS;
+                self.pos = next_packet(previous, skip, self.seam)? * PACKET_BITS;
             }
             self.pos += HEADER_BITS;
         }
@@ -144,7 +163,7 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` into `out` (cleared and reused),
 /// returning its length and next-frame offset.
 pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
-    read_frame_into_inner(data, start, out, None).map(|(meta, _)| meta)
+    read_frame_into_inner(data, start, out, None, NO_SEAM).map(|(meta, ..)| meta)
 }
 
 /// Sequential variant of [`read_frame_into`] that carries the within-packet
@@ -167,7 +186,8 @@ pub fn read_frame_into_with_cursor(
     } else {
         None
     };
-    let Some((meta, next_frame_index)) = read_frame_into_inner(data, start, out, known_index)
+    let Some((meta, next_frame_index, _)) =
+        read_frame_into_inner(data, start, out, known_index, NO_SEAM)
     else {
         *cursor = PacketCursor::default();
         return None;
@@ -192,14 +212,18 @@ pub fn read_frame_into_with_cursor(
     Some(meta)
 }
 
+/// [`read_frame_into`] in `data` with a second buffer from packet `seam` on
+/// ([`NO_SEAM`]: one buffer); also the next frame's index in its packet, and
+/// the bit after the frame's last.
 fn read_frame_into_inner(
     data: &[u8],
     start: usize,
     out: &mut Vec<u8>,
     known_index: Option<u32>,
-) -> Option<(FrameMeta, Option<u32>)> {
+    seam: usize,
+) -> Option<(FrameMeta, Option<u32>, usize)> {
     out.clear();
-    let mut cursor = Cursor { data, pos: start };
+    let mut cursor = Cursor { data, pos: start, seam };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
@@ -214,8 +238,8 @@ fn read_frame_into_inner(
         out.push((cursor.bits(tail)? as u8) << (8 - tail));
     }
     let end = cursor.pos;
-    let (next, next_frame_index) = next_frame_indexed(data, start, end, known_index);
-    Some((FrameMeta { bits, start, next }, next_frame_index))
+    let (next, next_frame_index) = next_frame_indexed(data, start, end, known_index, seam);
+    Some((FrameMeta { bits, start, next }, next_frame_index, end))
 }
 
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
@@ -231,6 +255,113 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     })
 }
 
+/// Whether the frame at bit `start` of `data` runs past the end of `data`,
+/// where [`read_frame`] gives `None` as it does past the last frame: its
+/// length field is cut by the end, or the field is a frame's and its bits
+/// are not all there. Such a frame goes on in the next input buffer
+/// ([`read_frame_across`]). A cut field of ones only is padding.
+pub fn crosses_end(data: &[u8], start: usize) -> bool {
+    crosses_end_in(data, start, NO_SEAM)
+}
+
+/// [`crosses_end`] of `data` with a second buffer from packet `seam` on.
+fn crosses_end_in(data: &[u8], start: usize, seam: usize) -> bool {
+    if start >= data.len().saturating_mul(8) {
+        return false;
+    }
+    let mut cursor = Cursor { data, pos: start, seam };
+    let mut length = 0u32;
+    for i in 0..LENGTH_BITS {
+        match cursor.bit() {
+            Some(bit) => length = length << 1 | bit,
+            None => return length != (1 << i) - 1,
+        }
+    }
+    length > LENGTH_BITS
+        && length != 0x7fff
+        && read_frame_into_inner(data, start, &mut Vec::new(), None, seam).is_none()
+}
+
+/// Why [`read_frame_across`] did not read a frame across two buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Across {
+    /// A packet of the first buffer the frame runs through says other
+    /// streams' packets follow it past the buffer's end: where the stream
+    /// goes on in the next buffer is not known ([`next_packet`]).
+    Skip,
+    /// The frame runs past the end of the next buffer too.
+    Short,
+    /// The next buffer does not go on with the frame: its headers say
+    /// otherwise (another stream, the same one from elsewhere, memory that
+    /// holds no stream), or what is read there is no frame.
+    Other,
+}
+
+/// The frame that begins at bit `start` of a buffer and runs past its end
+/// ([`crosses_end`]), read on into the next buffer: `joined` is the first
+/// buffer's packets from the frame's own on (`seam` of them, `start` a bit
+/// in them), then the next buffer's. The stream goes on at the next
+/// buffer's first packet, after its header, when the first buffer's
+/// packets lead there exactly. The frame's bits go to `out`; positions,
+/// `next` too, are in `joined`.
+///
+/// Only when the next buffer's headers continue the frame: each of its
+/// packets the frame runs through whole has no frame start, and the one it
+/// ends in either has a frame start exactly where this one ends, or has
+/// none and is padding (ones) from there to its end. Another stream, the
+/// same one from elsewhere, or a buffer of zeros is not taken for the rest.
+/// (larp-amd 4.7.4.)
+pub fn read_frame_across(
+    joined: &[u8],
+    start: usize,
+    seam: usize,
+    out: &mut Vec<u8>,
+) -> Result<FrameMeta, Across> {
+    let seam_bits = seam.checked_mul(PACKET_BITS).ok_or(Across::Other)?;
+    if start >= seam_bits {
+        return Err(Across::Other);
+    }
+    // The first buffer's packets the frame runs through, as the cursor
+    // leaves them.
+    let mut p = start / PACKET_BITS;
+    while p < seam {
+        let skip = packet(joined, p).ok_or(Across::Other)?.skip as usize;
+        p = next_packet(p + 1, skip, seam).ok_or(Across::Skip)?;
+    }
+    let Some((frame, _, end)) = read_frame_into_inner(joined, start, out, None, seam) else {
+        return Err(if crosses_end_in(joined, start, seam) {
+            Across::Short
+        } else {
+            Across::Other
+        });
+    };
+    if end <= seam_bits + HEADER_BITS {
+        return Err(Across::Other);
+    }
+    let mut p = seam;
+    loop {
+        let header = packet(joined, p).ok_or(Across::Other)?;
+        let packet_end = (p + 1) * PACKET_BITS;
+        if end <= packet_end {
+            let continues = if header.frames == 0 {
+                ones(joined, end, packet_end)
+            } else {
+                end == p * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize
+            };
+            return if continues { Ok(frame) } else { Err(Across::Other) };
+        }
+        if header.frames != 0 {
+            return Err(Across::Other);
+        }
+        p = next_packet(p + 1, header.skip as usize, NO_SEAM).ok_or(Across::Other)?;
+    }
+}
+
+/// Whether bits `from..to` of `data` are all ones (none: true).
+fn ones(data: &[u8], from: usize, to: usize) -> bool {
+    (from..to).all(|p| data.get(p / 8).is_some_and(|byte| byte >> (7 - p % 8) & 1 == 1))
+}
+
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
 /// packet is padding.
@@ -239,6 +370,7 @@ fn next_frame_indexed(
     start: usize,
     end: usize,
     known_index: Option<u32>,
+    seam: usize,
 ) -> (Option<usize>, Option<u32>) {
     let index = start / PACKET_BITS;
     let Some(header) = packet(data, index) else {
@@ -258,7 +390,7 @@ fn next_frame_indexed(
                 let raw = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 ((raw << (at & 7)) >> (32 - LENGTH_BITS)) as usize
             } else {
-                let mut cursor = Cursor { data, pos: at };
+                let mut cursor = Cursor { data, pos: at, seam };
                 let Some(bits) = cursor.bits(LENGTH_BITS) else {
                     return (None, None);
                 };
@@ -296,15 +428,18 @@ fn next_frame_indexed(
             };
             p.skip
         } as usize;
-        let mut next = last_packet + 1 + skip;
+        let Some(mut next) = next_packet(last_packet + 1, skip, seam) else {
+            return (None, None);
+        };
         let Some(mut header) = packet(data, next) else {
             return (None, None);
         };
         while header.frames == 0 {
-            next += 1 + header.skip as usize;
-            let Some(next_header) = packet(data, next) else {
+            let after = next_packet(next + 1, header.skip as usize, seam);
+            let Some((after, next_header)) = after.and_then(|n| Some((n, packet(data, n)?))) else {
                 return (None, None);
             };
+            next = after;
             header = next_header;
         }
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
@@ -1492,6 +1627,142 @@ mod tests {
         assert_eq!(second.next, None);
         assert_eq!(scratch, [0, 32]);
         assert_eq!(scratch.capacity(), capacity);
+    }
+
+    /// Writes `value` as `n` bits, MSB first, at bit `pos`, over what is there.
+    fn set_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
+        for i in 0..n as usize {
+            let (p, bit) = (pos + i, (value >> (n as usize - 1 - i)) & 1);
+            data[p / 8] = (data[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+        }
+    }
+
+    /// `packets` packets of one stream: back-to-back frames of noise after
+    /// their length fields, `shortest` to `shortest + spread` bits long, then
+    /// padding of ones. The headers count the frames that begin in each.
+    fn noise_stream(seed: &mut u64, packets: usize, shortest: usize, spread: usize) -> (Vec<u8>, usize) {
+        const PAYLOAD: usize = PACKET_BITS - HEADER_BITS;
+        let mut noise = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let mut data: Vec<u8> = (0..packets * PACKET_BYTES).map(|_| noise() as u8).collect();
+        // Where payload bit `q` of the stream is in the buffer.
+        let at = |q: usize| q / PAYLOAD * PACKET_BITS + HEADER_BITS + q % PAYLOAD;
+        let mut headers = vec![(0u32, 0u32); packets];
+        let (mut q, mut frames) = (0, 0);
+        loop {
+            let len = shortest + noise() as usize % spread;
+            if q + len > packets * PAYLOAD {
+                break;
+            }
+            let header = &mut headers[q / PAYLOAD];
+            if header.0 == 0 {
+                header.1 = (q % PAYLOAD) as u32;
+            }
+            header.0 += 1;
+            for i in 0..LENGTH_BITS {
+                let bit = (len >> (LENGTH_BITS - 1 - i)) as u32 & 1;
+                set_bits(&mut data, at(q + i as usize), 1, bit);
+            }
+            q += len;
+            frames += 1;
+        }
+        for padding in q..packets * PAYLOAD {
+            set_bits(&mut data, at(padding), 1, 1);
+        }
+        for (p, &(count, first)) in headers.iter().enumerate() {
+            set_bits(&mut data, p * PACKET_BITS, 32, count << 26 | first << 11);
+        }
+        (data, frames)
+    }
+
+    /// Every frame of `data`, from its first packet's first.
+    fn walk(data: &[u8]) -> Vec<Frame> {
+        let mut at = packet(data, 0).map(|p| HEADER_BITS + p.first_frame_bit as usize);
+        let mut frames = Vec::new();
+        while let Some(frame) = at.and_then(|bit| read_frame(data, bit)) {
+            at = frame.next;
+            frames.push(frame);
+        }
+        frames
+    }
+
+    #[test]
+    fn a_stream_cut_into_two_inputs_gives_every_frame() {
+        let mut seed = 0x2545_f491_4f6c_dd1d;
+        let mut crossed = 0;
+        for round in 0..48 {
+            // Short frames, and frames longer than a packet (a packet with no start).
+            let (shortest, spread) = if round % 2 == 0 { (300, 4000) } else { (9_000, 23_000) };
+            let packets = 3 + round % 4;
+            let (data, written) = noise_stream(&mut seed, packets, shortest, spread);
+            let whole = walk(&data);
+            assert_eq!(whole.len(), written, "round {round}");
+            for cut in 1..packets {
+                let (first, second) = data.split_at(cut * PACKET_BYTES);
+                // The frames wholly in the first input, then the one that only begins there.
+                let mut at = packet(first, 0).map(|p| HEADER_BITS + p.first_frame_bit as usize);
+                let mut seen = 0;
+                while let Some(frame) = at.and_then(|bit| read_frame(first, bit)) {
+                    assert_eq!((frame.start, &frame.data), (whole[seen].start, &whole[seen].data));
+                    seen += 1;
+                    at = frame.next;
+                }
+                let Some(start) = at else {
+                    assert!(whole.get(seen).is_none_or(|f| f.start >= cut * PACKET_BITS), "round {round} cut {cut}");
+                    continue;
+                };
+                if seen == whole.len() {
+                    assert!(!crosses_end(first, start), "padding is no frame: round {round} cut {cut}");
+                    continue;
+                }
+                assert!(crosses_end(first, start), "round {round} cut {cut}");
+                let own = start / PACKET_BITS;
+                let joined = [&first[own * PACKET_BYTES..], second].concat();
+                let mut out = vec![7; 3];
+                let got = read_frame_across(&joined, start % PACKET_BITS, cut - own, &mut out).unwrap();
+                let base = own * PACKET_BITS;
+                assert_eq!(out, whole[seen].data, "round {round} cut {cut}");
+                assert_eq!(got.bits, whole[seen].bits);
+                assert_eq!(got.next.map(|n| n + base), whole[seen].next, "round {round} cut {cut}");
+                crossed += 1;
+            }
+        }
+        assert!(crossed > 60, "{crossed}");
+    }
+
+    #[test]
+    fn a_frame_is_not_read_on_into_an_input_that_does_not_continue_it() {
+        // One frame of 20000 bits from the first packet's start, padding after it.
+        let stream = || {
+            let mut data = vec![0xffu8; 2 * PACKET_BYTES];
+            set_bits(&mut data, 0, 32, 1 << 26);
+            set_bits(&mut data, HEADER_BITS, LENGTH_BITS, 20_000);
+            set_bits(&mut data, PACKET_BITS, 32, 0);
+            data
+        };
+        let across = |data: &[u8]| read_frame_across(data, HEADER_BITS, 1, &mut Vec::new()).map(|f| f.bits);
+        let data = stream();
+        assert!(crosses_end(&data[..PACKET_BYTES], HEADER_BITS));
+        assert_eq!(across(&data), Ok(20_000));
+        // The next input is zeros, begins a frame of its own elsewhere, or is cut short.
+        let mut zeros = stream();
+        zeros[PACKET_BYTES..].fill(0);
+        assert_eq!(across(&zeros), Err(Across::Other));
+        let mut other = stream();
+        set_bits(&mut other, PACKET_BITS, 32, 2 << 26 | 100 << 11);
+        assert_eq!(across(&other), Err(Across::Other));
+        assert_eq!(across(&data[..PACKET_BYTES]), Err(Across::Short));
+        // The first input's last packet says another stream's packet follows: where this one goes on is unknown.
+        let mut interleaved = stream();
+        set_bits(&mut interleaved, 0, 32, 1 << 26 | 1);
+        assert_eq!(across(&interleaved), Err(Across::Skip));
+        // Padding and a place past the end are no frames.
+        assert!(!crosses_end(&data, 2 * PACKET_BITS - 9));
+        assert!(!crosses_end(&data, 2 * PACKET_BITS));
     }
 
     #[test]

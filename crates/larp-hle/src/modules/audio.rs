@@ -20,7 +20,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use super::xasync::E_INVALIDARG;
@@ -56,10 +56,46 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // The APU heap.
 
+/// A heap block's host memory, freed when the heap and every [`HeapSlice`]
+/// in it are done with it: the title may free a block while a decoder is
+/// still reading it (larp-amd 4.7.4).
+struct Backing {
+    host: usize,
+    layout: Layout,
+}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `heap_alloc` with this layout, and this is
+        // the last that names it.
+        unsafe { std::alloc::dealloc(self.host as *mut u8, self.layout) };
+    }
+}
+
 struct Block {
     size: usize,
     apu: u32,
-    layout: Layout,
+    backing: Arc<Backing>,
+}
+
+/// Bytes of a heap block, whose memory stays while this does.
+struct HeapSlice {
+    _backing: Arc<Backing>,
+    host: *mut u8,
+    len: usize,
+}
+
+impl HeapSlice {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: inside the block `_backing` keeps, which the title and the
+        // audio hardware share like on the console.
+        unsafe { std::slice::from_raw_parts(self.host, self.len) }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts_mut(self.host, self.len) }
+    }
 }
 
 struct Heap {
@@ -129,8 +165,8 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+    let backing = Arc::new(Backing { host: ptr as usize, layout });
+    heap.blocks.insert(ptr as usize, Block { size, apu, backing });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -146,10 +182,10 @@ fn heap_free(ptr: *mut u8) {
         return;
     };
     heap.by_apu.remove(&block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    heap.give_back(block.apu, block.apu + block.backing.layout.size() as u32);
     drop(heap);
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    // Freed here, or by the decoder that still holds a slice of it.
+    drop(block);
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -202,14 +238,16 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
 
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+fn heap_bytes(apu: u32, len: usize) -> Option<HeapSlice> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    heap_range_fits(heap.blocks[&host].size, offset, len)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    let block = &heap.blocks[&host];
+    heap_range_fits(block.size, offset, len).then(|| HeapSlice {
+        _backing: block.backing.clone(),
+        host: (host + offset) as *mut u8,
+        len,
+    })
 }
 
 pub extern "system" fn ApuAlloc(
@@ -373,6 +411,8 @@ struct Tuning {
     lead_ms: u32,
     hold: Duration,
     refill: bool,
+    /// A frame that runs past the end of its input is read on in the next.
+    carry: bool,
 }
 
 fn tuning() -> &'static Tuning {
@@ -401,6 +441,7 @@ fn tuning() -> &'static Tuning {
             lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
+            carry: enabled("LARP_XMA_CARRY"),
         }
     })
 }
@@ -467,7 +508,65 @@ struct Voice {
     ended: bool,
     /// First observation of both inputs empty, while keeping the decoder warm.
     dry_since: Option<Instant>,
+    /// (`LARP_XMA_CARRY`) The head of a frame that ran past the end of the
+    /// input it began in, read on at the start of the next input.
+    head: Option<Head>,
     trace: Trace,
+}
+
+/// The head of a frame that runs past the end of its input: that input's
+/// packets from the frame's own on, and the frame's first bit in them.
+struct Head {
+    packets: Vec<u8>,
+    at: usize,
+}
+
+/// What happened at the ends of inputs since the start.
+mod seam {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    pub(super) const CROSSED: usize = 0;
+    pub(super) const CARRIED: usize = 1;
+    pub(super) const OTHER: usize = 2;
+    pub(super) const SHORT: usize = 3;
+    pub(super) const SKIP: usize = 4;
+    pub(super) const LOOPING: usize = 5;
+    pub(super) const DRY: usize = 6;
+    pub(super) const LET_GO: usize = 7;
+
+    pub(super) fn add(which: usize) {
+        COUNTS[which].fetch_add(1, Relaxed);
+    }
+
+    /// The counts, at most once a minute and only when they changed.
+    pub(super) fn say() {
+        static LAST: Mutex<Option<(Instant, [u64; 8])>> = Mutex::new(None);
+        let mut last = super::lock(&LAST);
+        if last.is_some_and(|(at, _)| at.elapsed().as_secs() < 60) {
+            return;
+        }
+        let n = COUNTS.each_ref().map(|c| c.load(Relaxed));
+        if n[CROSSED] == 0 || last.is_some_and(|(_, seen)| seen == n) {
+            return;
+        }
+        *last = Some((Instant::now(), n));
+        tracing::info!(
+            "XMA inputs since the start: {} frames ran past the end of their input, {} read on into the next \
+             (LARP_XMA_CARRY); not read across: {} the next input did not go on with, {} ran past it too, {} packet \
+             skip past the end, {} looping, {} at a dry spell, {} next input unreadable or read from elsewhere",
+            n[CROSSED],
+            n[CARRIED],
+            n[OTHER],
+            n[SHORT],
+            n[SKIP],
+            n[LOOPING],
+            n[DRY],
+            n[LET_GO],
+        );
+    }
 }
 
 impl Voice {
@@ -484,6 +583,7 @@ impl Voice {
             skip,
             ended: false,
             dry_since: None,
+            head: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -885,8 +985,8 @@ fn fill_block(context: Context, voice: &mut Voice) -> Option<u32> {
     }
     let write = context.field(0, 27, 5) % size;
     let address = context.get(7).checked_add(write * BLOCK_BYTES as u32)?;
-    let out = heap_bytes(address, BLOCK_BYTES)?;
-    for pair in out.as_chunks_mut::<2>().0 {
+    let mut out = heap_bytes(address, BLOCK_BYTES)?;
+    for pair in out.bytes_mut().as_chunks_mut::<2>().0 {
         let sample = voice.pcm.pop_front().unwrap_or(0);
         voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
         pair.copy_from_slice(&sample.to_le_bytes());
@@ -942,6 +1042,10 @@ fn input_ready(context: Context, voice: &mut Voice, tuning: &Tuning, valid: u32)
         decoder.flush(&mut voice.frame);
         voice.pcm.extend(&voice.frame);
     }
+    // The flush reset the decoder: a frame pending across the gap goes.
+    if voice.head.take().is_some() {
+        seam::add(seam::DRY);
+    }
     voice.ended = true;
     voice.frame_cursor = xma::PacketCursor::default();
     voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -967,19 +1071,47 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    // `LARP_XMA_CARRY`: the frame the last input ended in the middle of goes
+    // on at this one's start, if it is read from there.
+    let head = voice.head.take();
+    let Some(input) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+        if head.is_some() {
+            seam::add(seam::LET_GO);
+        }
         voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         context.set_field(2, 0, 26, 0);
         return true;
     };
+    let data = input.bytes();
+    if let Some(head) = head {
+        // The end of an input leaves the read position at 0: anything else is the title's.
+        if context.field(2, 0, 26) >= 32 {
+            seam::add(seam::LET_GO);
+        } else if decode_across(context, voice, current, data, head) {
+            return true;
+        }
+    }
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
         voice.frame_cursor = xma::PacketCursor::default();
     }
     let Some(frame) = xma::read_frame_into_with_cursor(data, at, &mut voice.encoded, &mut voice.frame_cursor) else {
-        // This input is used up. A refill of the same slot starts from its first packet.
+        // This input is used up. A frame that runs past its end goes on in the next input.
+        if xma::crosses_end(data, at) {
+            seam::add(seam::CROSSED);
+            if tuning.carry {
+                if context.field(0, 12, 8) > 0 {
+                    seam::add(seam::LOOPING);
+                } else {
+                    const PACKET_BITS: usize = xma::PACKET_BYTES * 8;
+                    let packets = data[at / PACKET_BITS * xma::PACKET_BYTES..].to_vec();
+                    voice.head = Some(Head { packets, at: at % PACKET_BITS });
+                }
+            }
+        }
+        // A refill of the same slot starts from its first packet.
         voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         context.set_field(2, 0, 26, 0);
@@ -1032,6 +1164,48 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
     true
 }
 
+/// (`LARP_XMA_CARRY`) Decodes the frame whose head the last input ended
+/// with on into `data`, the start of input `current`, and sets the read
+/// position after it; false when it is not read across there.
+fn decode_across(context: Context, voice: &mut Voice, current: u32, data: &[u8], head: Head) -> bool {
+    let seam = head.packets.len() / xma::PACKET_BYTES;
+    let mut joined = head.packets;
+    joined.extend_from_slice(data);
+    let frame = match xma::read_frame_across(&joined, head.at, seam, &mut voice.encoded) {
+        Ok(frame) => frame,
+        Err(why) => {
+            seam::add(match why {
+                xma::Across::Skip => seam::SKIP,
+                xma::Across::Short => seam::SHORT,
+                xma::Across::Other => seam::OTHER,
+            });
+            return false;
+        }
+    };
+    seam::add(seam::CARRIED);
+    let channels = context.channels();
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.sample_rate()));
+    let pcm = &mut voice.frame;
+    pcm.clear();
+    voice.trace.frames += 1;
+    if let Err(e) = decoder.decode(&voice.encoded, frame.bits, pcm) {
+        voice.trace.bad_frames += 1;
+        if voice.trace.bad_frames <= 2 {
+            tracing::debug!(at = head.at, bits = frame.bits, %e, "XMA frame across two inputs: did not decode");
+        }
+    }
+    let skip = (voice.skip * channels).min(pcm.len());
+    voice.skip -= skip / channels;
+    voice.pcm.extend(&pcm[skip..]);
+    voice.frame_cursor = xma::PacketCursor::default();
+    let next = frame.next.map_or(0, |n| n - seam * xma::PACKET_BYTES * 8);
+    if next == 0 {
+        context.set_field(0, 20 + current, 1, 0);
+    }
+    context.set_field(2, 0, 26, next as u32);
+    true
+}
+
 const XMA_WORKERS: usize = 2;
 static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
 
@@ -1059,6 +1233,9 @@ fn wake_decoder_slot(index: u32) {
                     let mut busy = Vec::new();
                     loop {
                         let _active = xma().pump_partition(&mut busy, worker, workers);
+                        if worker == 0 {
+                            seam::say();
+                        }
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -1384,6 +1561,7 @@ mod tests {
             lead_ms: 60,
             hold: Duration::from_secs(60),
             refill: true,
+            carry: true,
         };
         let mut voice = Voice::new(new_buffers(60), 0);
         voice.pcm.push_back(23);
@@ -1409,6 +1587,64 @@ mod tests {
         assert!(input_ready(context, &mut voice, &tuning, 2));
         assert!(!voice.ended);
         assert_eq!(context.field(2, 26, 6), 0);
+    }
+
+    /// One mono frame of 20000 bits that goes on from a packet into the next, then padding.
+    fn crossing_stream() -> Vec<u8> {
+        let mut data = vec![0xffu8; 2 * xma::PACKET_BYTES];
+        data[..4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+        data[4..6].copy_from_slice(&((20_000u16 << 1) | 1).to_be_bytes());
+        data[xma::PACKET_BYTES..xma::PACKET_BYTES + 4].fill(0);
+        data
+    }
+
+    /// Two inputs of one packet each, the frame's head in the first and `second` in the other:
+    /// the samples and frames decoded, and the inputs left.
+    fn decode_crossing(carry: bool, second: &[u8]) -> (usize, u32, u32) {
+        let (host, apu) = heap_alloc(2 * xma::PACKET_BYTES, xma::PACKET_BYTES).unwrap();
+        let next = apu + xma::PACKET_BYTES as u32;
+        heap_bytes(apu, xma::PACKET_BYTES).unwrap().bytes_mut().copy_from_slice(&crossing_stream()[..xma::PACKET_BYTES]);
+        heap_bytes(next, second.len()).unwrap().bytes_mut().copy_from_slice(second);
+        let mut words = [0; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set_field(0, 0, 12, 1);
+        context.set_field(1, 0, 12, 1);
+        context.set_field(0, 20, 2, 3);
+        context.set(5, apu);
+        context.set(6, next);
+        let tuning = Tuning { priority: false, lead_ms: 60, hold: Duration::from_secs(60), refill: true, carry };
+        let mut voice = Voice::new(new_buffers(60), 0);
+        let mut steps = 0;
+        while decode(context, &mut voice, &tuning) {
+            steps += 1;
+            assert!(steps < 16, "never ends");
+        }
+        heap_free(host);
+        assert!(voice.head.is_none());
+        (voice.pcm.len(), voice.trace.frames, context.field(0, 20, 2))
+    }
+
+    #[test]
+    fn a_frame_across_two_inputs_is_decoded_with_carry_and_lost_without() {
+        let rest = crossing_stream().split_off(xma::PACKET_BYTES);
+        assert_eq!(decode_crossing(true, &rest), (xma::FRAME_SAMPLES, 1, 0));
+        assert_eq!(decode_crossing(false, &rest), (0, 0, 0));
+        // An input that does not go on with it is read from its own start, as before.
+        let zeros = vec![0; xma::PACKET_BYTES];
+        assert_eq!(decode_crossing(true, &zeros), decode_crossing(false, &zeros));
+    }
+
+    #[test]
+    fn a_heap_slice_outlives_the_block_the_title_frees() {
+        let (host, apu) = heap_alloc(4096, 2048).unwrap();
+        let mut slice = heap_bytes(apu, 4096).unwrap();
+        slice.bytes_mut().fill(0x5a);
+        let kept = Arc::downgrade(&slice._backing);
+        heap_free(host);
+        assert!(heap_bytes(apu, 4096).is_none_or(|other| other.host != slice.host), "still given out");
+        assert!(slice.bytes().iter().all(|&b| b == 0x5a));
+        drop(slice);
+        assert!(kept.upgrade().is_none(), "freed with the last slice");
     }
 
     #[test]
