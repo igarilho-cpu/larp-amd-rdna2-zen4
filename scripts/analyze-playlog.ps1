@@ -47,12 +47,12 @@ if ($Compare -and -not $Baseline) { $Baseline = $Compare }
 
 function Get-Median([double[]]$v) {
     if (-not $v -or $v.Count -eq 0) { return [double]::NaN }
-    $s = $v | Sort-Object; $n = $s.Count
+    $s = @($v | Sort-Object); $n = $s.Count
     if ($n % 2) { return [double]$s[($n - 1) / 2] } else { return ([double]$s[$n / 2 - 1] + [double]$s[$n / 2]) / 2 }
 }
 function Get-Pct([double[]]$v, [double]$p) {
     if (-not $v -or $v.Count -eq 0) { return [double]::NaN }
-    $s = $v | Sort-Object
+    $s = @($v | Sort-Object)
     $i = [math]::Min($s.Count - 1, [math]::Max(0, [int][math]::Floor($p / 100 * ($s.Count - 1))))
     return [double]$s[$i]
 }
