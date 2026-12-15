@@ -71,13 +71,35 @@ pub(crate) fn lighting_gates_enabled() -> bool {
 }
 
 pub(crate) fn wave_fast_skip_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_WAVE_FAST_SKIP"))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_WAVE_FAST_SKIP").ok().as_deref().map(str::trim).and_then(|v| {
+            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else if !v.is_empty() {
+                Some(true)
+            } else {
+                None
+            }
+        })
+    });
+    asked.unwrap_or_else(|| !crate::emit::lower::host_is_rdna2())
 }
 
 pub(crate) fn loop_lighting_gates_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_LOOP_LIGHTING_GATES"))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_LOOP_LIGHTING_GATES").ok().as_deref().map(str::trim).and_then(|v| {
+            if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else if !v.is_empty() {
+                Some(true)
+            } else {
+                None
+            }
+        })
+    });
+    asked.unwrap_or_else(|| !crate::emit::lower::host_is_rdna2())
 }
 
 pub(crate) fn pixel_wave_skip_enabled() -> bool {

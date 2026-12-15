@@ -1859,6 +1859,8 @@ impl Module {
 
     fn opt_config_for(&self, passes: u32, profile: crate::emit::by_hash::OptProfile) -> OptConfig {
         use crate::emit::by_hash::OptProfile;
+        let is_amd = crate::emit::lower::host_is_amd();
+        let is_rdna2 = crate::emit::lower::host_is_rdna2();
         let resolved = match profile {
             OptProfile::Auto => {
                 const HIGH_PRESSURE_LIVE: usize = 64;
@@ -1868,7 +1870,16 @@ impl Module {
                 if passes & DEAD != 0 && !self.blocks.is_empty() {
                     let peak = self.peak_live_scalars();
                     let inv = self.count_invariant_heap_handles();
-                    if peak >= VERY_HIGH_PRESSURE_LIVE
+                    if is_amd {
+                        // Silicon-Limit v5.5: on AMD/RDNA 2, heap handles and table reads
+                        // live in dedicated SGPRs (zero VGPR cost). Keep full hoisting/LICM
+                        // instead of demoting to NVIDIA's `Balanced` anti-hoist profile.
+                        if peak < LOW_PRESSURE_WIDE_MAX {
+                            OptProfile::WideLoads
+                        } else {
+                            OptProfile::Standard
+                        }
+                    } else if peak >= VERY_HIGH_PRESSURE_LIVE
                         || (peak >= HIGH_PRESSURE_LIVE && inv >= HIGH_PRESSURE_INV_HANDLES)
                     {
                         OptProfile::Balanced
@@ -1883,13 +1894,17 @@ impl Module {
             }
             other => other,
         };
-        if profile == OptProfile::Auto && resolved == OptProfile::Balanced && self.gfx_reg() {
+        if profile == OptProfile::Auto && resolved == OptProfile::Balanced && self.gfx_reg() && !is_amd {
             return OptConfig {
                 sink_remat: SinkRematMode::CrossBlockAndRemat,
                 ..self.opt_config_of(resolved)
             };
         }
-        self.opt_config_of(resolved)
+        let mut cfg = self.opt_config_of(resolved);
+        if profile == OptProfile::Auto && is_rdna2 {
+            cfg.dom_loads = false;
+        }
+        cfg
     }
 
     /// What profile `resolved` runs (`Auto`: as `Standard`).
@@ -9166,6 +9181,19 @@ impl Module {
     }
 
     fn relieve_pressure(&mut self, remat: bool, schedule: bool) {
+        // Silicon-Limit v5.5: `schedule_room` uses NVIDIA Ada warp tiers [40,48,64,80];
+        // on RDNA 2 early load hoisting widens VGPR live ranges past 64/96-VGPR cliffs.
+        // Default OFF on RDNA 2 unless explicitly requested via `LARP_SCHED_LOADS=1`.
+        let schedule = if crate::emit::lower::host_is_rdna2() {
+            schedule
+                && std::env::var("LARP_SCHED_LOADS")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+        } else {
+            schedule
+        };
         let tree = self.dominator_tree();
         let (_, _, _, _, peaks, _) = self.compute_liveness_info(&tree);
         let observation = AdaObservation::current();
@@ -12446,6 +12474,9 @@ impl Module {
     /// Rewrites linear 176-byte interval scan loops (`[start, start + len)`
     /// covering `tid`) into a 32-lane wave-cooperative scan.
     fn rewrite_interval_scan_loops(&mut self) -> bool {
+        if crate::emit::lower::host_max_wave() > 32 {
+            return false;
+        }
         if self.blocks.len() < 5
             || !self
                 .funcs

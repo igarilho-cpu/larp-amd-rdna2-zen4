@@ -3953,7 +3953,15 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += n_host_waves;
                 }
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // Ported from VictoryX-dev/Revive #146 (2c0e142a): a compute shader with a
+            // non-waterfall `v_readfirstlane_b32` must run at the console's wave width on
+            // Wave64-capable hosts (AMD) so a Wave32 8x8 tile pass cannot widen to 64 lanes.
+            let needs_first_lane_wave = (!host_uses_wave32() || wave == 32)
+                && insts().any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                });
+            if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
             }
         }
@@ -6062,6 +6070,14 @@ impl<'a> Lower<'a> {
                         return Err("a lane mask exchanged where not every lane runs");
                     }
                     xy = self.exchange_halves(at, xy.0);
+                } else if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
+                    // Ported from VictoryX-dev/Revive #146 (2c0e142a): a Wave32 PS/VS on
+                    // AMD Wave64 runs two independent 32-lane console waves per hardware wave;
+                    // lanes 0..31 read ballot dword 0 (`x`) and lanes 32..63 read dword 1 (`y`).
+                    let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let in_hi = self.s.m.cmp(at, pred::IUGE, lane, k32);
+                    xy.0 = self.s.m.select(at, in_hi, xy.1, xy.0);
                 }
                 self.ballots.insert(lo, xy);
                 xy
@@ -14250,6 +14266,16 @@ impl<'a> Lower<'a> {
                     }
                     return int(self, r);
                 }
+                let lane = if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
+                    // Ported from VictoryX-dev/Revive #146 (2c0e142a): OR bit 5 of
+                    // WaveGetLaneIndex() so upper-half lanes address 32..63.
+                    let me = self.s.op(self.cur, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let base = self.s.m.bin(self.cur, Bin::And, me, k32);
+                    self.s.m.bin(self.cur, Bin::Or, lane, base)
+                } else {
+                    lane
+                };
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
@@ -15518,7 +15544,13 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if !self.x.native.wave64 && self.mask_data == MaskData::Host && !host_uses_wave32() {
+                    // Ported from VictoryX-dev/Revive #146 (2c0e142a): mask `lane & 31`
+                    // on Wave64 hosts running Wave32 shaders so lanes 32..63 count within
+                    // their own 32-lane half-wave ballot.
+                    lane = m31(self, lane);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {

@@ -548,10 +548,28 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     if let Some(prof) = env.wildcard {
         return prof;
     }
+    // Silicon-Limit v5.5: the 49 Whiskey v0.1.1 profiles were tuned for NVIDIA's
+    // unified register file (disabling heap-handle hoisting and LICM). On AMD
+    // GPUs those handles live in dedicated SGPRs, so anti-hoisting hurts FPS.
+    // Opt-in via `LARP_AMD_WHISKEY_PROFILES=1`.
+    if crate::emit::lower::host_is_amd() && !amd_whiskey_profiles_enabled() {
+        return OptProfile::Auto;
+    }
     PROFILES
         .iter()
         .find(|e| e.0 == h)
         .map_or(OptProfile::Auto, |e| e.1)
+}
+
+fn amd_whiskey_profiles_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_AMD_WHISKEY_PROFILES")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+    })
 }
 
 /// The resolved optimization profile of the program currently being emitted on this thread.

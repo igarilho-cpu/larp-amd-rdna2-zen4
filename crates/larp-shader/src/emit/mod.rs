@@ -277,7 +277,11 @@ pub fn shader_opt() -> u32 {
         (shader_passes(value.as_deref(), None, false), asked)
     });
     if !asked && amd_strict_fp() {
-        passes & !(FAST_MUL_LEGACY | CLASS_CONE_MUL)
+        let mut mask = passes & !(FAST_MUL_LEGACY | CLASS_CONE_MUL);
+        if lower::host_is_rdna2() {
+            mask &= !bitcode::opt::DOM_LOADS;
+        }
+        mask
     } else {
         passes
     }
