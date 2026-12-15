@@ -1,12 +1,17 @@
-﻿Silicon-Limit v5.4 — Ryzen 7 5700X + RX 6600M 8 GB (sem ReBAR)
+﻿Silicon-Limit v5.6 Night RT — Ryzen 7 5700X + RX 6600M 8 GB (sem ReBAR)
 
-1. Rode configure.cmd uma vez e aponte a pasta do jogo.
-2. Jogue por um dos 4 atalhos:
+1. Extraia em uma pasta NOVA. Não copie por cima da versão antiga.
+2. Rode configure.cmd uma vez e aponte a pasta do jogo.
+3. Para trazer o seu save: rode Importar-Save-Antigo.cmd e cole o caminho da
+   pasta antiga. Ele copia só os saves e guarda uma cópia do que já estava aqui.
+   NÃO copie a pasta data inteira nem o settings.ini antigo: na v5.5 isso ligou
+   o frame generation 2x e desfez os ajustes de memória.
+4. Jogue por um dos 4 atalhos:
    Jogar-SeriesS-ComRT.cmd / Jogar-SeriesS-SemRT.cmd
    Jogar-SeriesX-ComRT.cmd / Jogar-SeriesX-SemRT.cmd
-3. Padrão: 1440p, FSR 4.1.2 Lite, modo Performance, frame generation desligado.
+5. Padrão: 1440p, FSR 4.1.2 Full, modo Performance, frame generation desligado.
    Para 4K Ultra Performance: copie settings-4k-ultraperf.ini por cima de
    data\7952987A\settings.ini.
-4. FSR 4 Full x Lite: menu F10 > "FSR 4 model" (vale no próximo início).
-5. A primeira abertura recompila os shaders (pode levar 15–20 min). É normal.
-6. Depois de jogar ~15 min, mande o arquivo logs\play.log.
+6. FSR 4 Full x Lite: menu F10 > "FSR 4 model" (vale no próximo início).
+7. A primeira abertura recompila os shaders (pode levar 15–20 min). É normal.
+8. Depois de jogar ~15 min, mande o arquivo logs\play.log.

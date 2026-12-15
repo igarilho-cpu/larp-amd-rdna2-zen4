@@ -10,7 +10,10 @@
 # Silicon-Limit v5.4 (packaging\launch.ps1, both profiles): the FSR 4 model is settings.ini's `fsr4_model`
 # (full | lite, F10, next start), resolved by larp.exe to bin\fsr-full / bin\fsr-lite with bin\fsr as the
 # fallback. USER_FSR_MODEL (v5.1.2 shortcuts) is still mapped to LARP_FSR4_MODEL, with a warning.
-param([switch]$Intro, [switch]$SeriesS, [string]$Exe = 'larp.exe', [string]$Log = '')
+#
+# -CardTimes (v5.6, Teste-Noite.cmd): the log says which shaders take the card's time (LARP_CARD_TIMES=1,
+# the heaviest forty behind each frame line). It costs a little: only for a measuring run.
+param([switch]$Intro, [switch]$SeriesS, [string]$Exe = 'larp.exe', [string]$Log = '', [switch]$CardTimes)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -113,6 +116,10 @@ if (Test-Path -LiteralPath $userPs1 -PathType Leaf) {
     Set-Location -LiteralPath $here
 }
 
+# A measuring run (-CardTimes): after user.env and user.ps1, so nothing there takes it away. It is in the
+# pipeline manifest's RUNTIME_ONLY list: the shader cache stays the one of the other shortcuts.
+if ($CardTimes) { $env:LARP_CARD_TIMES = '1' }
+
 # v5.1.2 compatibility: USER_FSR_MODEL is retired, larp.exe picks the folder itself (fsr4_model).
 if ($env:USER_FSR_MODEL) {
     $fsrModel = $env:USER_FSR_MODEL.Trim().ToLowerInvariant()
@@ -142,6 +149,7 @@ if (-not [string]::IsNullOrWhiteSpace($Log)) {
     if ($Log -match '[\\/]' -or $Log -match '\.\.') { throw "invalid -Log (must be a filename in logs\): $Log" }
     $logPath = Join-Path $logs $Log
 }
+if ($CardTimes) { Write-Host 'card times: on (LARP_CARD_TIMES=1), a measuring run' }
 Write-Host "exe:  $exePath"
 Write-Host "log:  $logPath"
 $p = Start-Process -FilePath $exePath -ArgumentList $args_ -NoNewWindow -PassThru `
