@@ -23,6 +23,7 @@ param(
     [ValidateSet('release', 'pgo1', 'pgo2')][string]$Stage = 'release',
     [string]$PgoDir,
     [string]$Version = 'v5.4',
+    [ValidateRange(1, 4)][int]$Jobs = 2,
     [string]$VcVars = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat',
     [string]$Dxc = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe'
 )
@@ -51,7 +52,8 @@ foreach ($line in $envDump) {
 }
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 $env:DXC = $Dxc
-$env:CARGO_BUILD_JOBS = '4'
+$env:CARGO_BUILD_JOBS = "$Jobs"
+[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
 
 $suffix = if ($Stage -eq 'release') { '' } else { "-$Stage" }
 $targetDir = Join-Path $repo "target-$cpu$suffix"

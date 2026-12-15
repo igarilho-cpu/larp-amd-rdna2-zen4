@@ -20,6 +20,8 @@ powershell -NoProfile -File scripts\analyze-playlog.ps1 -Log ..\..\jogar\Larp\lo
 param(
     [Parameter(Mandatory)][string]$Log,
     [string]$Baseline,
+    [string]$Compare,
+    [ValidateSet('', 'zen4', 'zen3')][string]$Profile = '',
     [switch]$ZeroSpill,
     [double]$FpsTolerancePct = 2,
     [double]$HitchTolerancePct = 5,
@@ -27,6 +29,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
+if ($Profile -eq 'zen3') { $ZeroSpill = $true }
+if ($Compare -and -not $Baseline) { $Baseline = $Compare }
 
 function Get-Median([double[]]$v) {
     if (-not $v -or $v.Count -eq 0) { return [double]::NaN }
@@ -49,7 +53,8 @@ function Read-PlayLog([string]$path) {
         Path = $path; Build = ''; Fsr4 = ''; MipBias = ''; FsrLoader = ''
         Fps = New-Object 'System.Collections.Generic.List[double]'
         HitchDt = New-Object 'System.Collections.Generic.List[double]'
-        Dominant = @{}; Hitches = 0
+        GpuWait = New-Object 'System.Collections.Generic.List[double]'
+        Dominant = @{}; Hitches = 0; Freezes500 = 0; MaxFreezeMs = 0.0
         Card = New-Object 'System.Collections.Generic.List[double]'
         Target = New-Object 'System.Collections.Generic.List[double]'
         Budget = New-Object 'System.Collections.Generic.List[double]'
@@ -80,12 +85,26 @@ function Read-PlayLog([string]$path) {
         if ($line -match 'FidelityFX loader') { $r.FsrLoader = ($line -replace '^.*?FSR:', 'FSR:').Trim() }
         if ($line -match 'unknown key `([^`]+)`') { $r.Unknown.Add($Matches[1]) }
         $f = $fpsRx.Match($line)
-        if ($f.Success -and $line -match 'larp_gpu::host' -and $late) { $r.Fps.Add([double]$f.Groups[1].Value); continue }
+        if ($f.Success -and $line -match 'larp_gpu::host' -and $late) {
+            $dm = [regex]::Match($line, '(\d+)\s+draws/frame')
+            if (-not $dm.Success -or [int]$dm.Groups[1].Value -ge 200) {
+                $r.Fps.Add([double]$f.Groups[1].Value)
+            }
+            continue
+        }
         if ($line -match 'hitch: frame interval exceeded') {
             $r.Hitches++
             $vals = @{}
             foreach ($m in $kv.Matches($line)) { $vals[$m.Groups[1].Value] = $m.Groups[2].Value }
-            if ($vals.ContainsKey('dt_ms')) { $r.HitchDt.Add([double]$vals['dt_ms']) }
+            if ($vals.ContainsKey('dt_ms')) {
+                $dtv = [double]$vals['dt_ms']
+                $r.HitchDt.Add($dtv)
+                if ($dtv -ge 500.0) {
+                    $r.Freezes500++
+                    if ($dtv -gt $r.MaxFreezeMs) { $r.MaxFreezeMs = $dtv }
+                }
+            }
+            if ($vals.ContainsKey('gpu_wait_ms')) { $r.GpuWait.Add([double]$vals['gpu_wait_ms']) }
             $best = ''; $bestV = -1.0
             foreach ($p in $parts) {
                 if ($vals.ContainsKey($p) -and [double]$vals[$p] -gt $bestV) { $bestV = [double]$vals[$p]; $best = $p }
@@ -114,7 +133,10 @@ function Read-PlayLog([string]$path) {
     $r.UnderTargetPct = if ($r.Card.Count) { 100.0 * $under / $r.Card.Count } else { [double]::NaN }
     $r.OverBudget = $over
     $prep = [int]$r.Dominant['prep_ms']
+    $gpuDom = [int]$r.Dominant['gpu_wait_ms']
     $r.PrepShare = if ($r.Hitches) { 100.0 * $prep / $r.Hitches } else { 0.0 }
+    $r.GpuShare = if ($r.Hitches) { 100.0 * $gpuDom / $r.Hitches } else { 0.0 }
+    $r.GpuWaitMean = if ($r.GpuWait.Count) { ($r.GpuWait | Measure-Object -Average).Average } else { 0.0 }
     return [pscustomobject]$r
 }
 
@@ -129,7 +151,7 @@ function Write-Report($r, [string]$label) {
     $r | Add-Member -NotePropertyName FpsMean -NotePropertyValue $mean -Force
     Write-Host ("   FPS (after {0}s, {1} samples of ~5s): mean {2:n1}  p5 {3:n1}  min {4:n1}" -f $SkipSeconds, $fps.Count, $mean, (Get-Pct $fps 5), ($(if ($fps.Count) { ($fps | Measure-Object -Minimum).Minimum } else { [double]::NaN })))
     $dt = [double[]]$r.HitchDt.ToArray()
-    Write-Host ("   hitches: {0}  dt median {1:n1} ms  p90 {2:n1}  max {3:n1}  prep-dominant {4:n0}%" -f $r.Hitches, (Get-Median $dt), (Get-Pct $dt 90), ($(if ($dt.Count) { ($dt | Measure-Object -Maximum).Maximum } else { [double]::NaN })), $r.PrepShare)
+    Write-Host ("   hitches: {0}  dt median {1:n1} ms  p90 {2:n1}  max {3:n1}  prep-dominant {4:n0}%  gpu-dominant {5:n0}% (gpu_wait mean {6:n1} ms)  freezes>=500ms: {7} (max {8:n0} ms)" -f $r.Hitches, (Get-Median $dt), (Get-Pct $dt 90), ($(if ($dt.Count) { ($dt | Measure-Object -Maximum).Maximum } else { [double]::NaN })), $r.PrepShare, $r.GpuShare, $r.GpuWaitMean, $r.Freezes500, $r.MaxFreezeMs)
     if ($r.Dominant.Count) {
         Write-Host ("   dominant: " + (($r.Dominant.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', '))
     }
