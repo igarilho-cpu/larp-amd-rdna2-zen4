@@ -517,6 +517,186 @@ pub(crate) struct Lowered {
     pub f16_sites: super::f16native::Sites,
 }
 
+/// The programs [`widen_amd`] widens by default on an RDNA 2 host ([`set_host_rdna2`]).
+///
+/// `39f0e9aeb156a61c` (`CS_ScreenProbes_ActivateRays`): widened, AMD's compiler makes 103,019 instructions
+/// of it instead of 191,891 (scratch 3,664 bytes instead of 5,520); RX 6900 XT, intro cutscene: the program
+/// 2.70 to 1.59 ms a frame, 31.0 to 31.8 fps (Edynu, `docs/amd-rdna2-performance-notes.md` there, runs u3 and w2).
+const WIDEN_AMD_RDNA2: &[u64] = &[0x39f0_e9ae_b156_a61c];
+
+/// Whether the program being emitted ([`super::by_hash::current_hash`]) is widened on an AMD host too:
+/// a compute program whose descriptor is joined behind per-lane branches then keeps one handle for the
+/// wave, as on the console ([`Lower::split_join`]), instead of each lane's own, marked non-uniform.
+///
+/// Why per program: AMD's compiler crashed on the widened form on an RX 9070 XT (RDNA 4, larp-amd #348),
+/// and on an RX 6900 XT it compiles most widened programs worse: of 319 such programs compiled with RGA
+/// (gfx1030), one got smaller and 318 bigger, `0a5ecfee6b79e13b` (hair shadows) from 0 to 2,736 bytes of
+/// scratch and 0.34 to 1.84 ms. Both forms compute the same.
+///
+/// `LARP_WIDEN_AMD`: unset, empty or `default` the host's default ([`WIDEN_AMD_RDNA2`] on an RDNA 2 host,
+/// none on another); `0`/`off`/`none` none; `1`/`all`/`on` every such program; hashes of 16 hex digits
+/// (`0x` allowed) separated by commas those (`default` among them adds the default list); a hash with `-`
+/// in front is left out (`1,-0a5ecfee6b79e13b`: all but that one). A value with none of these keeps the
+/// default.
+pub fn widen_amd() -> bool {
+    widen_amd_list().widens(super::by_hash::current_hash(), host_is_amd() && host_is_rdna2())
+}
+
+/// Whether [`widen_amd`]'s default list is in use on this host: part of the shader cache key, since the
+/// value of `LARP_WIDEN_AMD` alone does not say it.
+pub fn widen_amd_host_default() -> bool {
+    widen_amd_list().default && host_is_amd() && host_is_rdna2()
+}
+
+fn widen_amd_list() -> &'static WidenAmd {
+    static LIST: std::sync::OnceLock<WidenAmd> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_widen_amd(&std::env::var("LARP_WIDEN_AMD").unwrap_or_default()))
+}
+
+/// Which programs [`widen_amd`] widens.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WidenAmd {
+    /// The host's default list ([`WIDEN_AMD_RDNA2`] on an RDNA 2 host).
+    default: bool,
+    all: bool,
+    only: Vec<u64>,
+    not: Vec<u64>,
+}
+
+impl WidenAmd {
+    fn widens(&self, hash: u64, rdna2: bool) -> bool {
+        let listed = self.all || self.only.contains(&hash) || (self.default && rdna2 && WIDEN_AMD_RDNA2.contains(&hash));
+        listed && !self.not.contains(&hash)
+    }
+}
+
+fn parse_widen_amd(value: &str) -> WidenAmd {
+    let mut list = WidenAmd::default();
+    let mut understood = false;
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        match token.as_str() {
+            "" => {}
+            "default" => (list.default, understood) = (true, true),
+            "0" | "off" | "none" => understood = true,
+            "1" | "all" | "on" => (list.all, understood) = (true, true),
+            t => {
+                let (to, t) = match t.strip_prefix('-') {
+                    Some(rest) => (&mut list.not, rest.trim()),
+                    None => (&mut list.only, t),
+                };
+                let digits = t.strip_prefix("0x").unwrap_or(t);
+                if digits.len() == 16 {
+                    if let Ok(h) = u64::from_str_radix(digits, 16) {
+                        to.push(h);
+                        understood = true;
+                    }
+                }
+            }
+        }
+    }
+    if !understood {
+        list.default = true;
+    }
+    list
+}
+
+#[cfg(test)]
+mod shift_min_tests {
+    /// Where the clamp of `Shader::op` takes byte `x`.
+    fn clamp(x: u32) -> u32 {
+        x.min(0x7fff_ffc0)
+    }
+
+    /// `Lower::shifted` without `shift_min`: the sum, or the offset where the sum passes 2^32.
+    fn wrapped(off: u32, shift: u32) -> u32 {
+        let sum = off.wrapping_add(shift);
+        if sum < shift { off } else { sum }
+    }
+
+    /// With `shift_min`.
+    fn min_first(off: u32, shift: u32) -> u32 {
+        off.min(0x7fff_ff00) + shift
+    }
+
+    fn offsets() -> Vec<u32> {
+        let mut all = vec![0, 4, 0xfc, 0x1000, 0x00ff_fff0, 0x7ffe_fff0, 0x7fff_0000, 0x7fff_fe00];
+        for k in 0..0x200u32 {
+            all.extend([0x7fff_fc00 + k * 4, 0xffff_f800 + k * 4, 0x8000_0000 + k * 4]);
+        }
+        let mut x = 0x9e37_79b9u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            all.push(x & !3);
+        }
+        all
+    }
+
+    /// Through a host view (shift from the table, at most 0x80): the same byte, or past
+    /// every host view (2^31 - 256 bytes and more) both ways, unclamped (at most 2^31 - 128).
+    #[test]
+    fn a_table_shift_after_the_min_reads_the_same_bytes() {
+        for shift in [0, 4, 8, 12, super::super::shader::SHIFT_STRUCTURE] {
+            for off in offsets() {
+                let (was, now) = (clamp(wrapped(off, shift)), min_first(off, shift));
+                assert!(now <= 0x7fff_ff80, "{off:#x} + {shift:#x}: {now:#x} needs the clamp");
+                assert!(was == now || (was >= 0x7fff_ff00 && now >= 0x7fff_ff00), "{off:#x} + {shift:#x}: {was:#x} {now:#x}");
+            }
+        }
+    }
+
+    /// Through the heap view (its bytes' offset there as the shift, below `CONSTANTS_REACH`):
+    /// the same byte, or past the heap view both ways, clamped or not.
+    #[test]
+    fn a_heap_view_shift_after_the_min_reads_the_same_bytes() {
+        let reach = super::super::shader::CONSTANTS_REACH as u32;
+        for shift in [0x10, 0x1230, 0x00ff_fff0, 0x4000_0000, reach - 0x10] {
+            for off in offsets() {
+                let was = clamp(wrapped(off, shift));
+                for now in [clamp(min_first(off, shift)), min_first(off, shift)] {
+                    assert!(was == now || (was >= reach && now >= reach), "{off:#x} + {shift:#x}: {was:#x} {now:#x}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod widen_amd_tests {
+    use super::parse_widen_amd as parse;
+    const A: u64 = 0x39f0_e9ae_b156_a61c;
+    const B: u64 = 0x0a5e_cfee_6b79_e13b;
+
+    #[test]
+    fn the_default_is_the_rdna2_list() {
+        for v in ["", " ", "default", "39f0e9", "zz"] {
+            let l = parse(v);
+            assert!(l.widens(A, true) && !l.widens(B, true), "{v}");
+            assert!(!l.widens(A, false), "{v}: not on another host");
+        }
+    }
+
+    #[test]
+    fn off() {
+        for v in ["0", "off", "none"] {
+            assert!(!parse(v).widens(A, true), "{v}");
+        }
+    }
+
+    #[test]
+    fn all_only_and_not() {
+        assert!(parse("1").widens(A, false) && parse("all").widens(B, true));
+        let only = parse("0a5ecfee6b79e13b");
+        assert!(only.widens(B, true) && !only.widens(A, true), "a list replaces the default");
+        let more = parse("default,0a5ecfee6b79e13b");
+        assert!(more.widens(A, true) && more.widens(B, true));
+        let but = parse("1, -0x0a5ecfee6b79e13b");
+        assert!(but.widens(A, true) && !but.widens(B, true));
+        assert!(!parse("-39f0e9aeb156a61c").widens(A, true));
+    }
+}
+
 /// An on-by-default switch: off for `0`, `off` or `false`.
 pub(crate) fn env_switch_on(name: &str) -> bool {
     env_switch_value(std::env::var(name).ok().as_deref())
@@ -11084,11 +11264,13 @@ impl<'a> Lower<'a> {
         // Not on an AMD host: AMD's D3D12 shader compiler (`amdxc64.dll`) crashes or faults on
         // the widened form (RX 9070 XT, `larp-amd` #348 / PR #419); keeping the handle
         // non-uniform per lane avoids both compiler crashes and world-entry device removals.
+        // On RDNA 2 the widened form is mostly compiled worse, but for a few programs better:
+        // those are widened there ([`widen_amd`]).
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
-            && !host_is_amd()
+            && (!host_is_amd() || widen_amd())
             && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Some(true);

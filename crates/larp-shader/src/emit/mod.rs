@@ -139,7 +139,7 @@ pub use lower::{
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, host_is_rdna4, set_host_rdna2, set_host_rdna4};
-pub use lower::{host_native_amd, set_host_native};
+pub use lower::{host_native_amd, set_host_native, widen_amd_host_default};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,

@@ -189,6 +189,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",
+    "LARP_WIDEN_AMD",
 ];
 
 /// Keep the paired-code allocator fallback and the three paired shadow routes
