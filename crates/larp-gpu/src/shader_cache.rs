@@ -169,6 +169,8 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
         // RDNA 2 needs per-lane descriptor indices in one additional program,
         // even if a kill-policy override makes both generations look identical.
         hash.update(&[u8::from(larp_shader::emit::host_is_rdna2())]);
+        // And whether it is AMD's own compiler under Windows' D3D12 (not Wine).
+        hash.update(&[u8::from(larp_shader::emit::host_native_amd())]);
         if let Some(value) = larp_shader::emit::kills_go_on_key() {
             hash.update(b"LARP_KILLS_GO_ON=");
             hash.update(value.as_bytes());

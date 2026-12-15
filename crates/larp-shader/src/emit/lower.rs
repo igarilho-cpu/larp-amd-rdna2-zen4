@@ -3100,6 +3100,28 @@ pub fn host_is_rdna2() -> bool {
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_NATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host runs D3D12 itself (Windows' runtime and the card
+/// maker's driver), not under Wine, where vkd3d-proton turns the DXIL into SPIR-V for another
+/// compiler.
+pub fn set_host_native(on: bool) {
+    HOST_NATIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host is an AMD card under Windows' own D3D12 ([`set_host_amd`],
+/// [`set_host_native`]), unless `LARP_NATIVE_AMD=0`: the forms only AMD's D3D12 compiler is
+/// known to take as they are meant (a pixel program's helper lanes, `Module::helpers_never_run`;
+/// loops left with several latches, `Module::single_latches`). RDNA 2 only, where Edynu
+/// measured them (larp-amd-rdna 171fe5e0). Part of the shader cache key.
+pub fn host_native_amd() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_is_amd()
+        && host_is_rdna2()
+        && HOST_NATIVE.load(std::sync::atomic::Ordering::Relaxed)
+        && !*OFF.get_or_init(|| std::env::var("LARP_NATIVE_AMD").is_ok_and(|v| v.trim() == "0"))
+}
+
 static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is an RX 9000 card (RDNA 4,

@@ -19095,8 +19095,8 @@ mod pr3145_tests {
             m1.optimise(ALL);
             m2.optimise(ALL);
             assert_eq!(m1.usage(), m2.usage());
-            m1.single_latches();
-            m2.single_latches();
+            m1.single_latches(true);
+            m2.single_latches(true);
             let b1 = m1.write();
             let b2 = m2.write();
             assert_eq!(b1, b2, "non-deterministic output on seed {seed}");
@@ -19119,7 +19119,7 @@ mod pr3145_tests {
             let mut m = build_random_module(seed);
             m.optimise(ALL);
             let u = m.usage();
-            m.single_latches();
+            m.single_latches(true);
             let bytes = m.write();
             digest.update(&[
                 u8::from(u.wave_ops),
@@ -19141,7 +19141,7 @@ mod pr3145_tests {
             let mut m = build_random_module(seed);
             m.optimise(ALL);
             let _ = black_box(m.usage());
-            m.single_latches();
+            m.single_latches(true);
             total_bytes += black_box(m.write()).len();
         }
         let elapsed_mod = t0.elapsed();

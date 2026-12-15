@@ -5,9 +5,9 @@
 //!
 //! Ported from Edynu/larp-amd-rdna (GPL-3.0), by Edynu.
 
-use super::super::{Module, Op, Term, successors};
+use super::super::{Bin, Module, Op, Term, successors};
 #[cfg(test)]
-use super::super::{Bin, V, pred};
+use super::super::{V, pred};
 use super::JUMPS;
 
 impl Module {
@@ -88,6 +88,42 @@ impl Module {
         }
         changed
     }
+
+    /// A pixel program in which nothing makes the lanes run in whole quads
+    /// (no sample with implicit derivatives, no derivative or level of
+    /// detail, no quad operation) runs no helper lane on AMD's D3D12
+    /// compiler: without whole-quad mode EXEC is the covered lanes, so
+    /// `isHelperLane` is false in every lane that runs. Each such call
+    /// becomes `false` (an `and` of two, which FOLD folds; DEAD drops the
+    /// selects' other side): the reads of their own value a helper lane makes
+    /// in a waterfall loop (`Lower::helper_reads_own`) go, and the vector
+    /// loads behind them become scalar again. Returns how many calls.
+    ///
+    /// Only for AMD under Windows' own D3D12 (`lower::host_native_amd`): the
+    /// selects keep helper lanes out of a hang where other drivers run them.
+    pub(in crate::emit) fn helpers_never_run(&mut self) -> usize {
+        // Sample, SampleBias, SampleCmp, CalculateLOD, the derivatives, the quad
+        // operations, WriteSamplerFeedback(Bias), QuadVote, SampleCmpBias.
+        const QUADS: [i64; 14] = [60, 61, 64, 81, 83, 84, 85, 86, 122, 123, 174, 175, 222, 255];
+        const IS_HELPER_LANE: i64 = 221;
+        let mut calls = Vec::new();
+        for (i, inst) in self.insts.iter().enumerate() {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+                continue;
+            }
+            match args.first().and_then(|&a| self.int_value(a)) {
+                Some(IS_HELPER_LANE) => calls.push(i),
+                Some(k) if QUADS.contains(&k) => return 0,
+                _ => {}
+            }
+        }
+        let no = self.bool(false);
+        for &i in &calls {
+            self.insts[i].op = Op::Bin(Bin::And, no, no);
+        }
+        calls.len()
+    }
 }
 
 #[cfg(test)]
@@ -163,5 +199,72 @@ mod forward_tests {
         m.terminate(t, Term::Ret);
         assert!(m.forward());
         assert!(matches!(m.term(entry), Some(Term::Br(x)) if x == t));
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+    use super::super::super::Attr;
+
+    fn module() -> Module {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        let _ = m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        m
+    }
+
+    fn declare_void_fn(m: &mut Module, name: &str) -> V {
+        let (void, i32t) = (m.void(), m.int(32));
+        let ty = m.func_ty(void, vec![i32t]);
+        let _ = m.ptr(ty);
+        m.function(name, ty, Some(Attr::NoUnwind), false)
+    }
+
+    /// A pixel-like module: `select(isHelperLane, own, first)`, and a call of
+    /// `dx.op.<name>` with opcode `extra` if given.
+    fn helper_select(extra: Option<(&str, u32)>) -> (Module, u32) {
+        let mut m = module();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let helper_ty = m.func_ty(i1t, vec![i32t]);
+        let _ = m.ptr(helper_ty);
+        let helper = m.function("dx.op.isHelperLane.i1", helper_ty, Some(Attr::ReadOnly), false);
+        let entry = m.new_block();
+        if let Some((name, opcode)) = extra {
+            let f = declare_void_fn(&mut m, name);
+            let k = m.i32(opcode);
+            m.call(entry, f, vec![k]);
+        }
+        let k = m.i32(221);
+        let h = m.call(entry, helper, vec![k]);
+        let (own, first) = (m.i32(1), m.i32(2));
+        let _ = m.select(entry, h, own, first);
+        m.terminate(entry, Term::Ret);
+        let V::Inst(i) = h else { panic!("not an instruction") };
+        (m, i)
+    }
+
+    #[test]
+    fn helpers_never_run_where_nothing_runs_whole_quads() {
+        let (mut m, h) = helper_select(None);
+        assert_eq!(m.helpers_never_run(), 1);
+        let no = m.bool(false);
+        assert!(matches!(m.insts[h as usize].op, Op::Bin(Bin::And, a, b) if a == no && b == no));
+        // A gather or an explicit level does not make quads run either.
+        let (mut m, _) = helper_select(Some(("dx.op.sampleLevel.f32", 62)));
+        assert_eq!(m.helpers_never_run(), 1);
+        assert!(!m.write().is_empty());
+    }
+
+    #[test]
+    fn helpers_run_where_a_sample_takes_derivatives() {
+        for (name, opcode) in [("dx.op.sample.f32", 60), ("dx.op.derivCoarseX.f32", 83), ("dx.op.quadReadLaneAt.i32", 122)] {
+            let (mut m, h) = helper_select(Some((name, opcode)));
+            assert_eq!(m.helpers_never_run(), 0, "{name}");
+            assert!(matches!(m.insts[h as usize].op, Op::Call(..)), "{name}");
+        }
     }
 }

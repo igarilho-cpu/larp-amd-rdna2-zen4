@@ -1054,7 +1054,10 @@ impl Shader {
         if !compute && asked & super::bitcode::opt::JUMPS_ALL == 0 {
             joins &= !super::bitcode::opt::JUMPS;
         }
-        if passes != 0 || joins != 0 {
+        // A pixel program nothing runs in whole quads has no helper lanes on AMD's D3D12
+        // compiler: their reads of their own value go (`Module::helpers_never_run`).
+        let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;
+        if passes != 0 || joins != 0 || helpers {
             if passes != 0 {
                 self.m.optimise(passes);
             }
@@ -1536,7 +1539,8 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
-        self.m.single_latches();
+        // AMD's own D3D12 compiler needs no shared latch: the empty block costs it registers.
+        self.m.single_latches(!super::host_native_amd());
         self.m.shape_loops();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

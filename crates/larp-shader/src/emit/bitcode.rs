@@ -1494,10 +1494,16 @@ impl Module {
     /// back edges. Its legacy structurizer, in older vkd3d-proton builds, got
     /// loops leaving both to a return and to the code after them wrong, and
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
-    /// module is not reshaped for those builds.
-    pub fn single_latches(&mut self) {
+    /// module is not reshaped for those builds. `unify`: also a header with
+    /// several back edges gets one latch (not needed by AMD's own D3D12
+    /// compiler, where the empty latch block costs registers:
+    /// Edynu/larp-amd-rdna 171fe5e0).
+    pub fn single_latches(&mut self, unify: bool) {
         let analysis = self.analyze();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
+        if !unify {
+            return;
+        }
         if split {
             let analysis = self.analyze();
             self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
@@ -2743,7 +2749,7 @@ mod tests {
         m.set_phi(p_outer, vec![(zero, entry), (next, latch)]);
         m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
 
-        m.single_latches();
+        m.single_latches(true);
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }

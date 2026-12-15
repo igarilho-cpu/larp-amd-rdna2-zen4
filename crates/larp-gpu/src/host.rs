@@ -1868,6 +1868,8 @@ fn create() -> windows::core::Result<Host> {
                 .and_then(|a| a.GetDesc1().ok())
                 .is_some_and(|d| larp_shader::emit::rdna2_device(d.DeviceId));
         larp_shader::emit::set_host_rdna2(rdna2);
+        // Windows' own D3D12, not vkd3d-proton under Wine (`larp_shader::emit::host_native_amd`).
+        larp_shader::emit::set_host_native(!on_wine());
         // An RX 9000 card (RDNA 4): fast float math stays on there by default (#58, #65).
         let rdna4 = amd
             && adapter
@@ -1889,6 +1891,7 @@ fn create() -> windows::core::Result<Host> {
                 kills_go_on = larp_shader::emit::kills_go_on_key().as_deref().unwrap_or("off"),
                 strict_fp = larp_shader::emit::amd_strict_fp(),
                 shader_opt = larp_shader::emit::shader_opt(),
+                native_amd = larp_shader::emit::host_native_amd(),
                 "host device: AMD card, its workarounds are on"
             );
         }
