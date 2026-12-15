@@ -3,7 +3,7 @@
 [![Discord](https://img.shields.io/badge/Discord-加入-5865F2?logo=discord&logoColor=white)](https://discord.gg/UbvZsSkxz)
 [![QQ 群](https://img.shields.io/badge/QQ%20群-1137057759-12B7F5?logo=tencentqq&logoColor=white)](#社区)
 
-[English](README.md) · **简体中文**
+[English](README.vodka-rdna.md) · **简体中文**
 
 让 [VODKA](https://github.com/skuza-oss/vodka) 能在 **AMD Radeon 显卡**上运行的分支。VODKA 是 skuza 基于 `larp`（Xbox Series 兼容层）做的高性能分支，只支持 NVIDIA：在 AMD 显卡上编译着色器时会崩溃。本分支修复了这个问题。它用**你自己的游戏副本**，在 Windows PC 上运行这款游戏的 Xbox Series 版本。
 
@@ -92,7 +92,7 @@ VODKA 从不检查显卡是不是 AMD，所以 larp 的 AMD 版本里那些兼�
 
 ## 更多
 
-VODKA 自带的功能说明（超宽屏、键鼠操作、后期特效开关、Mod 等）、从源码构建的方法和完整致谢，请看[英文 README](README.md#using-it-from-vodkas-guide)。
+VODKA 自带的功能说明（超宽屏、键鼠操作、后期特效开关、Mod 等）、从源码构建的方法和完整致谢，请看[英文 README](README.vodka-rdna.md#using-it-from-vodkas-guide)。
 
 ## 许可证和致谢
 
