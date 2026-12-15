@@ -697,6 +697,23 @@ mod widen_amd_tests {
     }
 }
 
+/// `LARP_LIMIT_EXIT=1`: a compute loop that reaches its iteration limit ([`LOOP_LIMIT`]) leaves
+/// through one of its own exits instead of ending the lane ([`super::bitcode::Module::limit_exits`]).
+/// Off unless asked, and never with the loop report ([`super::loop_report`]), which tells where the
+/// limit is reached. One of [`crate::SWITCHES`].
+///
+/// Not exact at the limit: a lane that reaches it goes on after the loop, with what the loop left
+/// in its registers, where it used to end. The same for every lane that never reaches the limit.
+///
+/// Why: AMD's compiler (RDNA 2) keeps the loop's values apart for the lanes that left through the
+/// abort, and for every loop around it (Edynu/larp-amd-rdna 5ab0e8cb: 5cf00dc 256 to 186 VGPRs,
+/// bc6ca78d 193 to 129, 6697df 256 and 1,056 bytes of scratch to 215 and none; a night scene 25 to
+/// 28-29 fps on an RX 6900 XT).
+pub(super) fn limit_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LIMIT_EXIT").is_ok_and(|v| v.trim() == "1")) && !super::loop_report()
+}
+
 /// An on-by-default switch: off for `0`, `off` or `false`.
 pub(crate) fn env_switch_on(name: &str) -> bool {
     env_switch_value(std::env::var(name).ok().as_deref())
@@ -1624,8 +1641,6 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
-    /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
-    abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -4386,7 +4401,6 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
-            abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
@@ -18419,7 +18433,7 @@ impl<'a> Lower<'a> {
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
-        if let Some(a) = self.abort {
+        if let Some(a) = self.s.abort {
             return a;
         }
         let a = self.s.m.new_block();
@@ -18429,7 +18443,7 @@ impl<'a> Lower<'a> {
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
         self.s.m.terminate(a, Term::Ret);
-        self.abort = Some(a);
+        self.s.abort = Some(a);
         a
     }
 

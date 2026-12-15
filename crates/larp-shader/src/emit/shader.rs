@@ -418,6 +418,9 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// The block a lane stopped by the iteration limit leaves the program from
+    /// (`Lower::abort_block`), once a loop has one.
+    pub abort: Option<usize>,
 }
 
 impl Shader {
@@ -512,6 +515,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            abort: None,
         }
     }
 
@@ -1057,7 +1061,9 @@ impl Shader {
         // A pixel program nothing runs in whole quads has no helper lanes on AMD's D3D12
         // compiler: their reads of their own value go (`Module::helpers_never_run`).
         let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;
-        if passes != 0 || joins != 0 || helpers {
+        // A compute loop at its iteration limit leaves by its own exit (`LARP_LIMIT_EXIT`).
+        let abort = self.abort.filter(|_| compute && super::lower::limit_exit());
+        if passes != 0 || joins != 0 || helpers || abort.is_some() {
             if passes != 0 {
                 self.m.optimise(passes);
             }
@@ -1068,8 +1074,8 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
-            if joins != 0 {
-                self.m.finish_joins(joins);
+            if joins != 0 || abort.is_some() {
+                self.m.finish_joins(joins, abort);
             }
             let used = self.m.usage();
             for (flag, used) in [

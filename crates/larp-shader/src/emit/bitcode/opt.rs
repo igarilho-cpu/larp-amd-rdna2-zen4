@@ -17691,6 +17691,83 @@ mod pr3145_tests {
         assert!(copied > 500, "{copied} tails copied");
     }
 
+    /// Two counted loops, one in the other, each ending at its `ends` pass or at `limit`. A loop
+    /// of `own` kind tests its end and the limit at its back edge (`LaneExit::Branch` in
+    /// `Lower::exit`), any other at its head, its latch going to the abort block at the limit
+    /// (`LaneExit::Jump`). Returns the module and the abort block.
+    fn nested_loops(own: [bool; 2], ends: [u32; 2], limit: u32) -> (Module, usize) {
+        let Kit { mut m, b: entry, writes, .. } = kit();
+        let i32t = m.int(32);
+        let [ho, hi, body, ti, to, out, abort] = std::array::from_fn(|_| m.new_block());
+        let (zero, one, limit) = (m.i32(0), m.i32(1), m.i32(limit));
+        m.terminate(entry, Term::Br(ho));
+        let (co, ci) = (m.phi(ho, i32t), m.phi(hi, i32t));
+        // (head, count, what follows the head, latch, where the loop leaves to, its end)
+        let close = |m: &mut Module, k: usize, (h, count, next, latch, exit): (usize, V, usize, usize, usize)| {
+            let end = m.i32(ends[k]);
+            let n = m.bin(latch, Bin::Add, count, one);
+            if own[k] {
+                m.terminate(h, Term::Br(next));
+                let more = m.cmp(latch, pred::NE, n, end);
+                let ok = m.cmp(latch, pred::IULT, n, limit);
+                let more = m.bin(latch, Bin::And, more, ok);
+                m.terminate(latch, Term::CondBr(more, h, exit));
+            } else {
+                let over = m.cmp(h, pred::EQ, count, end);
+                m.terminate(h, Term::CondBr(over, exit, next));
+                let ok = m.cmp(latch, pred::IULT, n, limit);
+                m.terminate(latch, Term::CondBr(ok, h, abort));
+            }
+            n
+        };
+        let no = close(&mut m, 0, (ho, co, hi, to, out));
+        let ni = close(&mut m, 1, (hi, ci, body, ti, to));
+        m.set_phi(co, vec![(zero, entry), (no, to)]);
+        m.set_phi(ci, vec![(zero, ho), (ni, ti)]);
+        m.call(body, writes, vec![co, ci]);
+        m.terminate(body, Term::Br(ti));
+        m.call(out, writes, vec![limit, limit]);
+        m.terminate(out, Term::Ret);
+        m.terminate(abort, Term::Ret);
+        (m, abort)
+    }
+
+    /// `LARP_LIMIT_EXIT`: below the limit nothing changes, and a loop stuck at it stops the loops
+    /// around it, whichever way they test the limit (Edynu fc2c608e; the same fault as
+    /// VictoryX-dev/Revive #91, where the limits multiplied: 4,096 x 4,096 passes).
+    #[test]
+    fn limit_exits_never_multiply_the_limits_of_nested_loops() {
+        const LIMIT: u32 = 12;
+        const NEVER: u32 = 1000;
+        for own in [[false, false], [true, false], [false, true], [true, true]] {
+            for ends in [[1, 1], [3, 2], [2, 7], [10, 10], [NEVER, 3], [3, NEVER], [NEVER, NEVER]] {
+                let (plain, _) = nested_loops(own, ends, LIMIT);
+                let was = run(&plain, &[0; 7]);
+                let (mut m, abort) = nested_loops(own, ends, LIMIT);
+                m.finish_joins(JOINS, Some(abort));
+                let now = run(&m, &[0; 7]);
+                m.write();
+                if ends.iter().all(|&e| e < LIMIT) {
+                    assert_eq!(now, was, "{own:?} {ends:?}: below the limit");
+                    continue;
+                }
+                // Stuck, at most two rounds of the loop at its limit more than before.
+                assert!(
+                    now.len() <= was.len() + 2 * LIMIT as usize,
+                    "{own:?} {ends:?}: {} stores, {} before",
+                    now.len(),
+                    was.len()
+                );
+            }
+        }
+        // An inner loop stuck in an outer one that is stuck too: not 12 x 12 passes.
+        for outer in [false, true] {
+            let (mut m, abort) = nested_loops([outer, false], [NEVER, NEVER], LIMIT);
+            m.finish_joins(JOINS, Some(abort));
+            assert!(run(&m, &[0; 7]).len() <= 2 * LIMIT as usize + 1, "outer of its own kind: {outer}");
+        }
+    }
+
     /// The passes of `joins.rs`, alone and after every other one, against the interpreter.
     #[test]
     fn join_passes_leave_what_random_programs_store() {
@@ -17708,7 +17785,7 @@ mod pr3145_tests {
                 }
                 let reached = |m: &Module| m.reached().iter().filter(|&&r| r).count();
                 let was = reached(&m);
-                m.finish_joins(JOINS);
+                m.finish_joins(JOINS, None);
                 left_out += was.saturating_sub(reached(&m));
                 for (i, want) in inputs.iter().zip(&expected) {
                     assert_eq!(&run(&m, i), want, "seed {seed}, after {before}");
