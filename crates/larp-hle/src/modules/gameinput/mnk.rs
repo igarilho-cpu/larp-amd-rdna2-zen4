@@ -688,7 +688,7 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     }
     let tmp = path.with_extension("ini.new");
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    crate::settings::put_in_place(&tmp, path)
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {

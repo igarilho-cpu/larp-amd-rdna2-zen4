@@ -366,7 +366,26 @@ fn ours_status(target: Target) -> String {
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    put_in_place(&new, path)
+}
+
+/// Renames `new` over `path`, trying again for about 150 ms while another
+/// program (an antivirus looking at the file just written) has either open.
+/// After vodka 0.7.4 (readmet3xt-lab/Beer-by-Foxhound 7cfbd14).
+pub(crate) fn put_in_place(new: &Path, path: &Path) -> std::io::Result<()> {
+    retry_while_held(|| std::fs::rename(new, path))
+}
+
+fn retry_while_held<T>(mut act: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+    let held = |e: &std::io::Error| matches!(e.raw_os_error(), Some(5 | 32 | 33));
+    for wait_ms in [5, 10, 20, 40, 80] {
+        match act() {
+            Err(e) if held(&e) => std::thread::sleep(std::time::Duration::from_millis(wait_ms)),
+            done => return done,
+        }
+    }
+    act()
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
